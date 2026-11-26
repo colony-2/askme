@@ -1,0 +1,578 @@
+"""Adaptive scheduling. Human answers are authoritative; speculative jobs are read-only."""
+import asyncio
+import copy
+import hashlib
+import json
+import os
+import re
+import time
+import uuid
+from pathlib import Path
+
+from .models import SPECIAL, REJECTION_REASONS, Finding, Generation
+from .provider import APIProvider, DemoProvider, ProviderError
+from .store import now
+from .diagnostics import Trace, current_trace
+from .usage import current_usage_reporter
+
+ROOT = Path(__file__).resolve().parent.parent
+QUESTION_POLICY_VERSION = 2
+
+
+def uid():
+    return uuid.uuid4().hex
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def active_answers(state):
+    return [a for a in state['answers'] if a['active']]
+
+
+def values(state):
+    return {a['question_id']: a['option_id'] for a in active_answers(state)}
+
+
+def eligible(state, q):
+    actual = values(state)
+    return not q.get('disabled') and len(q['options']) <= 3 and q['id'] not in actual and all(
+        actual.get(c['question_id']) == c['option_id'] for c in q['requires'])
+
+
+def candidates(state):
+    return [q for q in state['questions'] if eligible(state, q)]
+
+
+def select_card(state):
+    available = candidates(state)
+    current = next((q for q in available if q['id'] == state.get('current')), None)
+    if current:
+        return current
+    topic = state.get('topic')
+    available.sort(key=lambda q: (q['topic'] != topic, -q['priority']))
+    card = available[0] if available else None
+    state['current'] = card['id'] if card else None
+    if card:
+        state['topic'] = card['topic']
+    return card
+
+
+def missing_links(documents):
+    names = {d['name'] for d in documents}
+    aliases = {'design.md': 'review_design.md', 'acceptance.md': 'review_acceptance.md', 'one-pager.md': 'review_one-pager.md'}
+    missing = []
+    for d in documents:
+        for target in re.findall(r'\]\(([^)]+)\)', d['content']):
+            path = target.split('#')[0]
+            if path and '://' not in path and path not in names and aliases.get(path) not in names:
+                missing.append({'document': d['name'], 'target': target})
+    return missing
+
+
+class Engine:
+    def __init__(self, store, providers=None):
+        self.store = store
+        self.providers = providers or {'demo': DemoProvider(), 'api': APIProvider()}
+        self.tasks = {}
+        self.loop_task = None
+        self.stopping = False
+        self.semaphore = asyncio.Semaphore(2)
+        self.pool_cap = int(os.getenv('QUESTION_POOL_CAP', '128'))
+        self.pool_target = min(int(os.getenv('QUESTION_POOL_TARGET', '64')), self.pool_cap)
+        self.max_calls = int(os.getenv('MAX_LLM_CALLS', '40'))
+        self.prefetch_ahead = max(0, int(os.getenv('PREFETCH_AHEAD_CALLS', '4')))
+
+    def create(self, request):
+        docs = [d.model_dump() for d in request.documents]
+        if not docs:
+            docs = [{'name': p.name, 'content': p.read_text()} for p in sorted((ROOT / 'reviews/archive').glob('*.md'))]
+        if not docs:
+            raise ValueError('No documents supplied and archive fixture is unavailable')
+        state = {'id': uid(), 'title': request.title, 'provider': request.provider,
+                 'question_policy_version': QUESTION_POLICY_VERSION, 'answer_layout_version': 2,
+                 'created_at': now(), 'updated_at': now(), 'documents': docs, 'drafts': copy.deepcopy(docs),
+                 'questions': [], 'answers': [], 'seq': 0, 'version': 0, 'epoch': 0, 'watermark': 0,
+                 'current': None, 'topic': None, 'bootstrapped': False, 'paused': False, 'error': None,
+                 'jobs': [], 'calls': 0, 'max_calls': self.max_calls, 'expanded': [], 'last_refill': None,
+                 'force': False, 'review_requested': False, 'review': None, 'reviews': [],
+                 'acceptances': [], 'edits': [], 'findings': [], 'ready_for_review': False,
+                 'missing_links': missing_links(docs), 'requests': {}, 'last_answer_at': time.time()}
+        self.store.save(state, [('imported', f'Imported {len(docs)} documents. {len(state["missing_links"])} unavailable local references.', {'provider': request.provider})])
+        return state
+
+    def public(self, state):
+        card = select_card(state)
+        available = candidates(state)
+        active = active_answers(state)
+        running = [j for j in state['jobs'] if j['status'] == 'running']
+        topics = list(dict.fromkeys(q['topic'] for q in state['questions']))
+        return {k: state[k] for k in ['id', 'title', 'provider', 'created_at', 'updated_at', 'version', 'paused', 'error', 'bootstrapped', 'review_requested', 'review', 'ready_for_review', 'missing_links', 'calls', 'max_calls']} | {
+            'question': card if not state['paused'] and not state['review_requested'] and not state['review'] else None,
+            'counts': {'answered': len(active), 'ready': min(8, len(available)), 'eligible': len(available),
+                       'conditional': len([q for q in state['questions'] if q['id'] not in values(state) and not eligible(state, q) and not q.get('disabled')]),
+                       'pool': len(state['questions']), 'pending': len([a for a in active if a['seq'] > state['watermark']])},
+            'topics': [{'name': t, 'answered': sum(a['topic'] == t for a in active)} for t in topics],
+            'jobs': running, 'answers': active, 'findings': state['findings'],
+            'usage_history': [{k: j[k] for k in (
+                'id', 'kind', 'status', 'started_at', 'elapsed_seconds', 'model',
+                'input_tokens', 'cached_input_tokens', 'output_tokens', 'http_requests',
+                'repair_attempts', 'usage_attempts', 'usage_missing') if k in j} for j in state['jobs']],
+            'documents': state['drafts'], 'originals': state['documents'], 'edits': state['edits'],
+            'acceptances': state['acceptances'],
+        }
+
+    def answer(self, sid, answer):
+        state = self.store.get(sid)
+        if answer.request_id in state['requests']:
+            return state
+        if state['paused'] or state['review_requested'] or state['review']:
+            raise ValueError('Resume refining before answering')
+        card = select_card(state)
+        if not card or card['id'] != answer.question_id or card['version'] != answer.question_version:
+            raise ValueError('This card changed. Your choice was not recorded; use the current question.')
+        options = {o['id']: o['label'] for o in card['options']} | SPECIAL
+        if answer.option_id not in options:
+            raise ValueError('Unknown answer option')
+        state['seq'] += 1
+        state['version'] += 1
+        event = {'id': uid(), 'seq': state['seq'], 'question_id': card['id'], 'question_version': card['version'],
+                 'question_text': card['text'], 'topic': card['topic'], 'kind': card['kind'],
+                 'option_id': answer.option_id, 'label': options[answer.option_id], 'active': True,
+                 'method': answer.method, 'elapsed_ms': answer.elapsed_ms, 'time': now()}
+        if answer.rejection_reason:
+            event['rejection_reason'] = answer.rejection_reason
+            event['response_text'] = answer.response_text
+            event['label'] = REJECTION_REASONS[answer.rejection_reason]
+            if answer.rejection_reason in ('dont_care', 'not_sure'):
+                event['option_id'] = answer.rejection_reason
+        position = card.get('proposal_option_id')
+        event['alignment'] = {'not_sure': 'uncertain', 'dont_care': 'delegated', 'none_fit': 'reframe'}.get(
+            event['option_id'],
+            'new_preference' if position is None else 'supports_proposal' if position == answer.option_id else 'challenges_proposal')
+        if answer.rejection_reason == 'not_applicable':
+            event['alignment'] = 'not_applicable'
+        before = {q['id'] for q in candidates(state)}
+        state['answers'].append(event)
+        state['requests'][answer.request_id] = event['id']
+        state['last_answer_at'] = time.time()
+        state['current'] = None
+        state['ready_for_review'] = False
+        # Quarantine questions with an uncertain framing or unmodeled scope dependency.
+        if event['option_id'] == 'none_fit' or card['kind'] == 'scope':
+            for q in state['questions']:
+                explicitly_depends = any(c['question_id'] == card['id'] for c in q['requires'])
+                if q['topic'] == card['topic'] and q['id'] != card['id'] and not explicitly_depends:
+                    q['disabled'] = True
+                    q['disabled_by'] = card['id']
+            state['force'] = True
+        select_card(state)
+        after = {q['id'] for q in candidates(state)}
+        events = [('answer_saved', f'Answer saved: {event["label"]}', {'answer_id': event['id'], 'sequence': state['seq'], 'method': answer.method})]
+        if after - before:
+            events.append(('branches_activated', f'{len(after - before)} prefetched questions activated.', {'question_ids': sorted(after - before)}))
+        removed = before - after - {card['id']}
+        if removed:
+            events.append(('questions_invalidated', f'{len(removed)} questions no longer eligible.', {'question_ids': sorted(removed)}))
+        self.store.save(state, events)
+        return state
+
+    def undo(self, sid, request_id):
+        state = self.store.get(sid)
+        if request_id in state['requests']:
+            return state
+        active = active_answers(state)
+        if not active:
+            raise ValueError('There is no answer to undo')
+        answer = active[-1]
+        answer['active'] = False
+        answer['superseded_at'] = now()
+        undone = next(q for q in state['questions'] if q['id'] == answer['question_id'])
+        state['requests'][request_id] = answer['id']
+        state['version'] += 1
+        state['epoch'] += 1
+        state['seq'] += 1
+        # Rebuild drafts from source to avoid retaining edits based on the undone answer.
+        state['drafts'] = copy.deepcopy(state['documents'])
+        state['edits'] = []
+        state['findings'] = []
+        state['watermark'] = 0
+        state['questions'] = [q for q in state['questions']
+                              if q['id'] in values(state) or q['id'] == undone['id']
+                              or q.get('generated_at', 0) < answer['seq']]
+        # Questions written before the undone answer remain usable; predicates
+        # still gate their branches. Quarantined roots can be considered again.
+        for q in state['questions']:
+            if q.get('disabled_by') == undone['id'] or q.get('invalidated_at', -1) >= answer['seq']:
+                q['disabled'] = False
+        undone['disabled'] = False
+        state['current'] = undone['id']
+        state['topic'] = undone['topic']
+        state['force'] = True
+        state['expanded'] = []
+        state['review'] = None
+        state['review_requested'] = False
+        state['error'] = None
+        self.store.save(state, [('answer_undone', 'Last answer undone. Dependent drafts and questions will be rebuilt.', {'answer_id': answer['id']})])
+        return state
+
+    def action(self, sid, action):
+        state = self.store.get(sid)
+        if action == 'pause':
+            state['paused'] = True
+        elif action == 'resume':
+            state['paused'] = False
+        elif action == 'retry':
+            state['error'] = None
+            if state['calls'] >= state['max_calls']:
+                state['max_calls'] += 20
+        elif action == 'review':
+            state['paused'] = False
+            state['review_requested'] = True
+        elif action == 'continue':
+            state['review'] = None
+            state['review_requested'] = False
+            state['paused'] = False
+        else:
+            raise ValueError('Unknown action')
+        self.store.save(state, [(action, {'pause': 'Paused. Answers are saved.', 'resume': 'Review resumed.', 'retry': 'Retry requested.', 'review': 'Preparing a review from all saved answers.', 'continue': 'Continuing refinement.'}[action], {})])
+        return state
+
+    def accept(self, sid, request):
+        state = self.store.get(sid)
+        review = state['review']
+        if not review or review['id'] != request.snapshot_id or review['version'] != state['version']:
+            raise ValueError('Review snapshot is stale. Prepare a new review before accepting.')
+        if not review['answers']:
+            raise ValueError('Record at least one choice before confirming your preferences.')
+        existing = next((a for a in state['acceptances'] if a['snapshot_id'] == review['id']), None)
+        if not existing:
+            record = {'snapshot_id': review['id'], 'reviewer': request.reviewer, 'time': now(),
+                      'document_hashes': review['document_hashes'], 'version': state['version'],
+                      'scope': 'Confirmation of recorded preferences and disclosed unresolved choices. This does not approve unseen documents or authorize execution.'}
+            state['acceptances'].append(record)
+            state['paused'] = True
+            self.store.save(state, [('accepted', 'The participant confirmed their recorded preferences.', {'snapshot_id': review['id'], 'reviewer': request.reviewer})])
+        return state
+
+    def context(self, state, hypothetical=None, topic=None):
+        return {'title': state['title'], 'documents': state['drafts'], 'original_documents': state['documents'],
+                'answers': active_answers(state), 'questions': state['questions'],
+                'findings': [Finding.model_validate(f).model_dump() for f in state['findings']],
+                'missing_references': state['missing_links'], 'hypothetical': hypothetical or [], 'topic': topic,
+                'answer_watermark': state['seq'], 'state_version': state['version']}
+
+    def validate_result(self, state, result, kind, hypothetical):
+        sources = {d['name'] for d in state['documents']}
+        known = {q['id']: q for q in state['questions']}
+        if len({q.id for q in result.questions}) != len(result.questions):
+            raise ProviderError('Generated duplicate question IDs; retry to regenerate.')
+        for q in result.questions:
+            known.setdefault(q.id, q.model_dump())
+        for index, q in enumerate(result.questions):
+            if not set(q.sources) <= sources:
+                raise ProviderError('Generated question referenced a missing source document.', details={
+                    'field': f'questions[{index}].sources', 'received': q.sources,
+                    'allowed': sorted(sources), 'unknown': sorted(set(q.sources) - sources)})
+            for c in q.requires:
+                parent = known.get(c.question_id)
+                if not parent or c.option_id not in {o['id'] for o in parent['options']} | set(SPECIAL):
+                    raise ProviderError('Generated branch has an invalid prerequisite.')
+            if kind == 'expand' and not all(c in [x.model_dump() for x in q.requires] for c in hypothetical):
+                raise ProviderError('Speculative question omitted its hypothetical prerequisites.')
+        def visit(qid, path):
+            if qid in path:
+                raise ProviderError('Generated question dependencies contain a cycle.')
+            for c in known[qid]['requires']:
+                visit(c['question_id'], path | {qid})
+        for q in result.questions:
+            visit(q.id, set())
+        if kind == 'expand' and (result.edits or result.findings or result.invalidations):
+            raise ProviderError('Speculative generation attempted to change actual proposal state.')
+        existing_ids = {q['id'] for q in state['questions']}
+        if any(i.question_id not in existing_ids for i in result.invalidations):
+            raise ProviderError('Invalidation referenced an unknown question.')
+        if kind == 'bootstrap' and result.edits:
+            raise ProviderError('Bootstrap cannot edit documents before human answers.')
+        for index, finding in enumerate(result.findings):
+            if not set(finding.sources) <= sources:
+                raise ProviderError('Generated finding referenced a missing source document.', details={
+                    'field': f'findings[{index}].sources', 'received': finding.sources,
+                    'allowed': sorted(sources), 'unknown': sorted(set(finding.sources) - sources)})
+        active_ids = {a['id'] for a in active_answers(state)}
+        for edit in result.edits:
+            if edit.document not in sources or not set(edit.answer_ids) <= active_ids:
+                raise ProviderError('Document edit lacked valid source or real-answer provenance.')
+
+    def merge(self, state, base, result, kind, hypothetical):
+        # Follow-up wording and relevance depend on the answer snapshot too,
+        # not just document edits. A newer answer can reject that whole framing.
+        if kind in ('reconcile', 'synthesize') and state['version'] != base['version']:
+            state['watermark'] = base['seq']
+            state['force'] = True
+            return [('stale_generation_skipped', 'Newer answers arrived; follow-ups and synthesis will be regenerated.',
+                     {'job_watermark': base['seq'], 'current_sequence': state['seq']})]
+        if kind == 'expand' and any(values(state).get(c['question_id'], c['option_id']) != c['option_id'] for c in hypothetical):
+            return [('stale_generation_skipped', 'The participant ruled out this prefetched branch; its questions were discarded.', {})]
+        self.validate_result(state, result, kind, hypothetical)
+        retired = []
+        # Relevance judgments also depend on the real-answer snapshot.
+        if state['version'] == base['version']:
+            for invalidation in result.invalidations:
+                if invalidation.question_id in values(state):
+                    continue
+                q = next(q for q in state['questions'] if q['id'] == invalidation.question_id)
+                q['disabled'] = True
+                q['disabled_reason'] = invalidation.reason
+                q['invalidated_at'] = base['seq']
+                retired.append(invalidation.model_dump())
+        known = {q['id'] for q in state['questions']}
+        added = 0
+        pending = [q for q in result.questions if q.id not in known]
+        while pending and len(state['questions']) < self.pool_cap:
+            model = next((q for q in pending if all(c.question_id in known for c in q.requires)), None)
+            if model is None:
+                break
+            pending.remove(model)
+            q = model.model_dump()
+            q['version'] = digest([q, state['epoch']])[:20]
+            q['origin'] = kind
+            q['generated_at'] = base['seq']
+            q['disabled'] = False
+            state['questions'].append(q)
+            known.add(q['id'])
+            added += 1
+        events = [('questions_prepared', f'{added} questions prepared ({kind}).', {'added': added, 'pool': len(state['questions'])})]
+        if retired:
+            events.append(('questions_invalidated', f'{len(retired)} irrelevant questions retired.', {'invalidations': retired}))
+        if kind != 'expand':
+            # Never apply prose against a state that acquired newer human answers.
+            if state['version'] == base['version']:
+                updated = copy.deepcopy(state['drafts'])
+                for edit in result.edits:
+                    doc = next(d for d in updated if d['name'] == edit.document)
+                    if doc['content'].count(edit.before) != 1:
+                        raise ProviderError('A proposed edit did not match exactly one current passage. No edits applied.')
+                    doc['content'] = doc['content'].replace(edit.before, edit.after, 1)
+                state['drafts'] = updated
+                for edit in result.edits:
+                    state['edits'].append(edit.model_dump() | {'time': now(), 'version': state['version']})
+                state['findings'] = [f.model_dump() for f in result.findings]
+                state['ready_for_review'] = result.ready_for_review
+                if result.edits:
+                    events.append(('draft_updated', f'{len(result.edits)} document edits applied to the draft.', {'version': state['version']}))
+            elif result.edits:
+                events.append(('stale_edits_skipped', 'Newer answers arrived; document edits will be regenerated.', {}))
+            state['watermark'] = base['seq']
+            # New scope answers may have requested another early reconciliation.
+            if state['version'] == base['version']:
+                state['force'] = False
+            if kind == 'bootstrap':
+                state['bootstrapped'] = True
+            if kind == 'synthesize' and state['version'] == base['version']:
+                unresolved = [{'text': a['question_text'], 'response': a['label']} for a in active_answers(state) if a['option_id'] in SPECIAL]
+                blockers = [f['text'] for f in state['findings'] if f['status'] == 'conflict']
+                blockers += [a['question_text'] for a in active_answers(state)
+                             if a['kind'] in ('scope', 'readiness') and a['option_id'] in ('not_sure', 'none_fit')]
+                snapshot = {'id': uid(), 'version': state['version'], 'watermark': state['seq'], 'created_at': now(),
+                            'summary': result.summary,
+                            'document_hashes': {d['name']: hashlib.sha256(d['content'].encode('utf-8')).hexdigest()
+                                                for d in state['drafts']},
+                            'documents': copy.deepcopy(state['drafts']), 'findings': copy.deepcopy(state['findings']),
+                            'answers': copy.deepcopy(active_answers(state)), 'unresolved': unresolved, 'blockers': blockers}
+                state['review'] = snapshot
+                state['reviews'].append(copy.deepcopy(snapshot))
+                state['review_requested'] = False
+                events.append(('review_ready', 'Versioned review snapshot is ready for your inspection.', {'snapshot_id': snapshot['id']}))
+        select_card(state)
+        return events
+
+    async def run_job(self, sid, kind, hypothetical=None, topic=None):
+        hypothetical = hypothetical or []
+        base = self.store.get(sid)
+        if base['paused'] or base['error']:
+            return
+        if base['calls'] >= base['max_calls']:
+            if kind != 'expand':
+                base['error'] = 'Session call budget reached. Continue with 20 more calls to process your saved answers.'
+                self.store.save(base, [('budget_reached', base['error'], {})])
+            return
+        job = {'id': uid(), 'kind': kind, 'status': 'running', 'started_at': now(), 'watermark': base['seq'],
+               'epoch': base['epoch'], 'hypothetical': hypothetical}
+        trace = Trace(sid, job['id'])
+        debug_details = {'debug_dir': str(trace.path)} if trace.path else {}
+        job.update(debug_details)
+        base['jobs'].append(job)
+        base['calls'] += 1
+        if kind == 'reconcile':
+            base['last_refill'] = base['seq']
+        if kind == 'expand':
+            base['expanded'].append(digest(hypothetical))
+        self.store.save(base, [('job_started', f'{kind.capitalize()} started.', {'job_id': job['id'], 'watermark': base['seq'], 'hypothetical': hypothetical, **debug_details})])
+        started = time.monotonic()
+        trace_token = current_trace.set(trace)
+        def record_usage(usage):
+            # Commit usage before parsing/merging, so failed output, cancellation,
+            # and stale results cannot erase requests that already used tokens.
+            latest = self.store.get(sid)
+            target = next(j for j in latest['jobs'] if j['id'] == job['id'])
+            target.update(usage)
+            self.store.save(latest, [('generation_usage', 'Generation token usage updated.',
+                                     {'job_id': job['id'], **usage})])
+        usage_token = current_usage_reporter.set(record_usage)
+        try:
+            context = self.context(base, hypothetical, topic)
+            trace.write('context.json', {'session_id': sid, 'job_id': job['id'], 'kind': kind,
+                                         'provider': base['provider'], 'epoch': base['epoch'], 'context': context})
+            async with self.semaphore:
+                current = self.store.get(sid)
+                if current['paused'] or current['epoch'] != base['epoch'] or (kind == 'expand' and current['review_requested']):
+                    raise asyncio.CancelledError()
+                output, usage = await self.providers[base['provider']].generate(kind, context)
+            trace.write('generation.json', {'output': output.model_dump(), 'usage': usage})
+            state = self.store.get(sid)
+            target = next(j for j in state['jobs'] if j['id'] == job['id'])
+            target.update(status='complete', elapsed_seconds=round(time.monotonic() - started, 2), **usage)
+            if state['epoch'] != base['epoch'] or state['paused'] or (kind == 'expand' and (state['review_requested'] or state['review'])):
+                target['status'] = 'discarded'
+                events = [('job_discarded', 'An obsolete generation result was discarded.', {'job_id': job['id']})]
+            else:
+                events = self.merge(state, base, output, kind, hypothetical)
+                events.append(('job_completed', output.summary, {'job_id': job['id'], 'elapsed_seconds': target['elapsed_seconds'], **usage}))
+            self.store.save(state, events)
+            trace.write('result.json', {'status': target['status'], 'events': events,
+                                        'state_version': state['version'], 'watermark': state['watermark']})
+        except asyncio.CancelledError:
+            state = self.store.get(sid)
+            target = next(j for j in state['jobs'] if j['id'] == job['id'])
+            target['status'] = 'interrupted'
+            target['elapsed_seconds'] = round(time.monotonic() - started, 2)
+            self.store.save(state, [('job_interrupted', f'{kind.capitalize()} interrupted; saved answers are intact.', {'job_id': job['id']})])
+        except Exception as exc:
+            trace.failure('failure.json', exc, stage='generation_or_validation')
+            state = self.store.get(sid)
+            target = next(j for j in state['jobs'] if j['id'] == job['id'])
+            target['status'] = 'failed'
+            target['elapsed_seconds'] = round(time.monotonic() - started, 2)
+            message = str(exc) if isinstance(exc, ProviderError) else f'Generation failed ({type(exc).__name__}). Saved answers are intact.'
+            target['error'] = message
+            if kind != 'expand' and state['epoch'] == base['epoch']:
+                state['error'] = message
+            self.store.save(state, [('job_failed', message, {'job_id': job['id'], 'kind': kind, **debug_details})])
+        finally:
+            current_usage_reporter.reset(usage_token)
+            current_trace.reset(trace_token)
+
+    def next_branch(self, state):
+        if len(state['questions']) >= self.pool_target or state['calls'] >= state['max_calls'] - 2:
+            return None
+        # Prefetch cannot spend the reconciliation budget, or run indefinitely
+        # while the person is idle. Real answers gradually release more work.
+        speculative_calls = sum(j['kind'] == 'expand' for j in state['jobs'])
+        allowance = min(state['max_calls'] // 2, self.prefetch_ahead + len(active_answers(state)) // 2)
+        if speculative_calls >= allowance:
+            return None
+        # Include recently answered parents so their unused branches can be prefetched.
+        ordered = sorted(state['questions'], key=lambda q: (q['id'] != state.get('current'), q['topic'] != state.get('topic'), -q['priority']))
+        for q in ordered:
+            if q.get('disabled') or len(q['requires']) >= 2:
+                continue
+            actual = values(state)
+            if any(c['question_id'] in actual and actual[c['question_id']] != c['option_id'] for c in q['requires']):
+                continue
+            for option in q['options'][:2]:
+                if q['id'] in actual and actual[q['id']] != option['id']:
+                    continue
+                path = q['requires'] + [{'question_id': q['id'], 'option_id': option['id']}]
+                if digest(path) not in state['expanded']:
+                    return path, q['topic']
+        return None
+
+    def schedule(self, state):
+        sid = state['id']
+        if state['paused'] or state['error'] or state['review']:
+            return
+        main_key, spec_key = (sid, 'main'), (sid, 'spec')
+        main_busy = main_key in self.tasks and not self.tasks[main_key].done()
+        spec_busy = spec_key in self.tasks and not self.tasks[spec_key].done()
+        pending = [a for a in active_answers(state) if a['seq'] > state['watermark']]
+        kind = None
+        if not main_busy:
+            if not state['bootstrapped']:
+                kind = 'bootstrap'
+            elif state['review_requested']:
+                kind = 'synthesize'  # Synthesis reconciles the complete actual-answer snapshot, including partial batches.
+            elif state['force'] or len(pending) >= 4 or (pending and (len(candidates(state)) <= 2 or time.time() - state['last_answer_at'] >= 30)):
+                kind = 'reconcile'
+            elif not candidates(state) and not state['ready_for_review'] and state['last_refill'] != state['seq']:
+                kind = 'reconcile'
+        if kind:
+            self.tasks[main_key] = asyncio.create_task(self.run_job(sid, kind))
+        if state['bootstrapped'] and not state['review_requested'] and not spec_busy and not kind and not main_busy and not state['ready_for_review']:
+            branch = self.next_branch(state)
+            if branch:
+                self.tasks[spec_key] = asyncio.create_task(self.run_job(sid, 'expand', *branch))
+
+    async def loop(self):
+        while not self.stopping:
+            for state in self.store.all():
+                self.schedule(state)
+            await asyncio.sleep(.2)
+
+    async def start(self):
+        for state in self.store.all():
+            if state.get('question_policy_version', 1) < QUESTION_POLICY_VERSION:
+                # Keep the previous round for audit, but do not turn editorial
+                # answers into product preferences or show its cached cards.
+                state.setdefault('previous_rounds', []).append({
+                    'policy_version': state.get('question_policy_version', 1), 'questions': state['questions'],
+                    'drafts': state['drafts'], 'edits': state['edits'], 'review': state['review']})
+                for answer in state['answers']:
+                    if answer['active']:
+                        answer['active'] = False
+                        answer['superseded_reason'] = 'previous_document_review_round'
+                state.update(question_policy_version=QUESTION_POLICY_VERSION, questions=[], current=None, topic=None,
+                             bootstrapped=False, expanded=[], last_refill=None, error=None, force=False,
+                             review=None, review_requested=False, ready_for_review=False, findings=[], edits=[],
+                             drafts=copy.deepcopy(state['documents']), watermark=state['seq'])
+                state['epoch'] += 1
+                state['version'] += 1
+                self.store.save(state, [('preference_round_started', 'Starting a fresh preference interview; the previous round remains in the audit history.', {})])
+            # Retire incompatible cached cards intact; never silently remove a
+            # fourth alternative or discard an existing preference.
+            if state.get('answer_layout_version', 1) < 2:
+                retired = {q['id'] for q in state['questions'] if len(q['options']) > 3 and q['id'] not in values(state)}
+                while True:
+                    descendants = {q['id'] for q in state['questions'] if q['id'] not in values(state)
+                                   and any(c['question_id'] in retired for c in q['requires'])}
+                    if descendants <= retired:
+                        break
+                    retired |= descendants
+                for q in state['questions']:
+                    if q['id'] in retired:
+                        q['disabled'] = True
+                        q['disabled_reason'] = 'Replace this cached card with at most three substantive choices.'
+                state['answer_layout_version'] = 2
+                if retired:
+                    state['current'] = None
+                    state['force'] = True
+                    state['epoch'] += 1
+                    state['version'] += 1
+                    state['expanded'] = []
+                self.store.save(state, [('answer_layout_updated', 'Down now opens a rejection follow-up. Existing answers are preserved.', {'retired_questions': sorted(retired)})])
+            interrupted = [j for j in state['jobs'] if j['status'] == 'running']
+            for job in interrupted:
+                job['status'] = 'interrupted'
+            if interrupted:
+                state['force'] = True
+                self.store.save(state, [('recovered', 'Recovered saved session after interrupted generation.', {})])
+        self.loop_task = asyncio.create_task(self.loop())
+
+    async def stop(self):
+        self.stopping = True
+        if self.loop_task:
+            self.loop_task.cancel()
+        for task in self.tasks.values():
+            task.cancel()
+        await asyncio.gather(*(list(self.tasks.values()) + ([self.loop_task] if self.loop_task else [])), return_exceptions=True)

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f6fa">
+  <title>Refine — one decision at a time</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <button class="brand" id="home-button" aria-label="Refine home"><span class="brand-mark" aria-hidden="true">✳</span> refine<span class="brand-period">.</span></button>
+    <span class="header-note">One decision at a time.</span>
+    <button id="new-button" class="quiet" hidden>New session</button>
+  </header>
+  <main>
+    <section id="home" class="home">
+      <div class="intro">
+        <span class="eyebrow">WHAT MATTERS TO YOU</span>
+        <h1>Your choices.<br>A plan that fits.</h1>
+        <p>Consider a few everyday situations. Choose what you would want to happen, and help us find the right approach.</p>
+        <div class="how"><span><b>01</b> Consider a situation</span><span><b>02</b> Choose what fits</span><span><b>03</b> Check your preferences</span></div>
+      </div>
+      <form id="start-form" class="start-panel">
+        <div class="panel-heading"><span class="mini-mark">✳</span><h2>Let’s find what fits</h2></div>
+        <div class="participant-only"><h3 id="participant-topic">Archiving unused cells</h3><p class="field-hint">No preparation needed. Just choose what would work best for you.</p></div><div class="operator-only"><label for="title">Interview topic</label>
+        <input id="title" value="Archiving unused cells" maxlength="120" required>
+        <label for="documents" class="upload-label">Proposal documents <span>Optional</span></label>
+        <button type="button" class="upload-zone" id="upload-button"><span class="upload-icon" aria-hidden="true">＋</span><strong id="upload-title">Choose Markdown files</strong><small id="upload-hint">Or use the included cell-archiving proposal</small></button>
+        <input id="documents" type="file" accept=".md,text/markdown" multiple class="file-input" tabindex="-1">
+        <label for="provider">Review engine</label>
+        <select id="provider"><option value="demo">Demo · no API key needed</option><option value="api">LLM · your configured model</option></select>
+        <p class="field-hint" id="provider-hint">Scripted questions let you try the full flow. Real proposal analysis uses your API key.</p>
+        </div><button type="submit" class="primary" id="start-button">Start choosing</button>
+        <p class="local-note participant-only">You can change your mind or take a break at any time.</p><p class="local-note operator-only">Operator setup. Source documents stay behind the participant experience.</p>
+      </form>
+      <section id="recent" class="recent" hidden><h2>Pick up where you left off</h2><div id="recent-list"></div></section>
+    </section>
+
+    <section id="workspace" class="workspace" hidden>
+      <div class="session-heading"><div><div class="eyebrow" id="mode-label">YOUR PREFERENCES</div><h1 id="session-title"></h1></div><button id="pause-button" class="secondary">Pause</button></div>
+      <div class="workspace-grid">
+        <aside class="overview">
+          <div class="overview-label">YOUR CHOICES</div>
+          <div class="answered-number"><span id="answered-count">0</span><small>decisions recorded</small></div>
+          <div id="topic-list" class="topic-list"></div>
+          <p class="overview-note">Each choice helps us understand what you want. Skip uncertainty, and change your mind whenever you need to.</p>
+          <button class="secondary full" id="review-button">Check my preferences</button>
+          <a class="text-link operator-only" id="export-side" href="#">Export current draft</a>
+        </aside>
+        <div class="main-column">
+          <nav class="view-tabs" aria-label="Review views"><button data-tab="questions" aria-selected="true">Questions</button><button class="operator-only" data-tab="documents" aria-selected="false">Documents <span id="edit-count"></span></button><button data-tab="activity" aria-selected="false">Activity</button><button data-tab="usage" aria-selected="false">Usage</button></nav>
+          <section id="questions-view">
+            <div id="error-panel" class="error-panel" role="alert" hidden><p id="error-text"></p><button class="secondary" id="retry-button">Retry generation</button></div>
+            <div id="question-host"></div>
+            <div class="flow-footer"><button id="undo-button" class="quiet">Undo last answer</button><button id="review-mobile" class="quiet">Check my preferences</button></div>
+            <div class="status-line"><span class="status-indicator" id="status-indicator"></span><span id="status-text" role="status" aria-live="polite">Preparing questions</span></div>
+            <div class="queue-note" id="queue-note"></div>
+          </section>
+          <section class="operator-only" id="documents-view" hidden><div class="section-intro"><h2>Your evolving proposal</h2><p>Draft changes are tied to your answers. Original documents remain intact.</p></div><div id="document-list"></div></section>
+          <section id="usage-view" hidden><div class="section-intro"><h2>Generation usage</h2><p>Token usage for this session. Each cycle is one generation job, including any repair request.</p></div><p id="usage-summary"></p><div id="usage-totals" class="usage-totals" aria-label="Session token totals"></div><p class="usage-help">Cached input is included in input. Counts include failed and discarded work when reported. <strong>—</strong> means not reported; <strong>≥</strong> marks a partial total. Earlier cycles may lack cached-token counts.</p><div id="usage-list"></div></section>
+          <section id="activity-view" hidden><div class="section-intro"><h2>Your progress</h2><p>See your choices being saved and related questions being prepared.</p><span class="pill operator-only" id="call-count"></span></div><ol id="activity-list" class="activity-list"></ol></section>
+        </div>
+      </div>
+    </section>
+  </main>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+  <dialog id="review-dialog"><div class="dialog-header"><div><span class="eyebrow">CHECK YOUR PREFERENCES</span><h2>Does this sound right?</h2></div><button class="icon-button" id="close-review" aria-label="Close review">×</button></div><div id="review-content"></div><div class="dialog-actions"><button class="secondary" id="continue-button">Keep choosing</button><a id="export-review" class="secondary operator-only" href="#">Export documents</a></div><form id="accept-form"><div class="operator-only"><label for="reviewer">Participant name (optional)</label><input id="reviewer" value="Participant" maxlength="120"></div><p class="field-hint">Confirm that these choices reflect what you want. Unanswered questions stay open, and you can keep refining later.</p><button class="primary" id="accept-button">These reflect my preferences</button></form></dialog>
+  <dialog id="source-dialog"><div class="dialog-header"><h2>Question context</h2><button class="icon-button" id="close-source" aria-label="Close context">×</button></div><div id="source-content"></div></dialog>
+</body>
+</html>

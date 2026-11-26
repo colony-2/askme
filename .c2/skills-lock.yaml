@@ -1,0 +1,23 @@
+version: 1
+skills:
+    - name: c2j-operations
+      source: c2j
+      ref: bundled
+      skill_path: skills/c2j-operations
+      scope: project
+      path: .agents/skills/c2j-operations
+      digest: sha256:9419d6271961b9cd94cf7d14eabec1e847203513f348544325e820944a203a90
+    - name: c2j-recipes
+      source: c2j
+      ref: bundled
+      skill_path: skills/c2j-recipes
+      scope: project
+      path: .agents/skills/c2j-recipes
+      digest: sha256:6f0f8ac26605bb5e30426ec4f2b38dc37eff3966839df9b512974b4af326964b
+    - name: c2ops-extension-ops
+      source: c2j
+      ref: bundled
+      skill_path: skills/c2ops-extension-ops
+      scope: project
+      path: .agents/skills/c2ops-extension-ops
+      digest: sha256:fe5221b1ac22932b8b154882bb3607b9871e2318ab17028f0b52852dbc4fc3e6

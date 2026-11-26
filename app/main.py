@@ -1,0 +1,185 @@
+import asyncio
+import difflib
+import io
+import json
+import logging
+import os
+import zipfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from .engine import Engine
+from .models import AcceptInput, AnswerInput, NewSession, UndoInput
+from .store import Store
+
+STATIC = Path(__file__).with_name('static')
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
+
+
+async def stop_services(app):
+    """Notify long-lived streams before the HTTP server starts draining them."""
+    if hasattr(app.state, 'shutdown_requested'):
+        app.state.shutdown_requested.set()
+    if hasattr(app.state, 'engine'):
+        await app.state.engine.stop()
+
+
+def create_app(db_path=None, providers=None):
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.shutdown_requested = asyncio.Event()
+        app.state.store = Store(db_path or os.getenv('DATABASE_PATH', 'data/synthesis.sqlite3'))
+        app.state.engine = Engine(app.state.store, providers)
+        try:
+            await app.state.engine.start()
+            yield
+        finally:
+            try:
+                await stop_services(app)
+            finally:
+                app.state.store.close()
+
+    app = FastAPI(title='Active specification synthesis', lifespan=lifespan)
+
+    @app.exception_handler(KeyError)
+    async def missing(request, exc):
+        from fastapi.responses import JSONResponse
+        return JSONResponse({'detail': 'Session not found'}, status_code=404)
+
+    @app.exception_handler(ValueError)
+    async def conflict(request, exc):
+        from fastapi.responses import JSONResponse
+        return JSONResponse({'detail': str(exc)}, status_code=409)
+
+    @app.middleware('http')
+    async def local_guard(request, call_next):
+        from fastapi.responses import JSONResponse
+        if app.state.shutdown_requested.is_set():
+            return JSONResponse({'detail': 'Server is shutting down. Saved progress is intact.'}, status_code=503)
+        if request.method == 'POST':
+            origin = request.headers.get('origin')
+            if origin and origin.rstrip('/') != str(request.base_url).rstrip('/'):
+                return JSONResponse({'detail': 'Cross-origin writes are not supported'}, status_code=403)
+            if int(request.headers.get('content-length', '0')) > 1_000_000:
+                return JSONResponse({'detail': 'Proposal upload is too large'}, status_code=413)
+        response = await call_next(request)
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        if request.url.path.startswith('/api/'):
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.get('/api/config')
+    async def config():
+        return {'api_configured': bool(os.getenv('LLM_API_KEY') and os.getenv('LLM_MODEL')),
+                'model': os.getenv('LLM_MODEL', ''), 'default_provider': 'api' if os.getenv('LLM_API_KEY') and os.getenv('LLM_MODEL') else 'demo'}
+
+    @app.get('/api/sessions')
+    async def sessions():
+        return [{'id': s['id'], 'title': s['title'], 'provider': s['provider'], 'updated_at': s['updated_at'],
+                 'answered': len([a for a in s['answers'] if a['active']])}
+                for s in sorted(app.state.store.all(), key=lambda s: s['updated_at'], reverse=True)]
+
+    @app.post('/api/sessions')
+    async def create(body: NewSession):
+        if body.provider == 'api' and not (os.getenv('LLM_API_KEY') and os.getenv('LLM_MODEL')):
+            raise HTTPException(400, 'Set LLM_API_KEY and LLM_MODEL on the server before starting an API session.')
+        state = app.state.engine.create(body)
+        return app.state.engine.public(state)
+
+    @app.get('/api/sessions/{sid}')
+    async def session(sid: str):
+        return app.state.engine.public(app.state.store.get(sid))
+
+    @app.post('/api/sessions/{sid}/answers')
+    async def answer(sid: str, body: AnswerInput):
+        return app.state.engine.public(app.state.engine.answer(sid, body))
+
+    @app.post('/api/sessions/{sid}/undo')
+    async def undo(sid: str, body: UndoInput):
+        return app.state.engine.public(app.state.engine.undo(sid, body.request_id))
+
+    @app.post('/api/sessions/{sid}/accept')
+    async def accept(sid: str, body: AcceptInput):
+        return app.state.engine.public(app.state.engine.accept(sid, body))
+
+    @app.post('/api/sessions/{sid}/actions/{action}')
+    async def action(sid: str, action: str):
+        return app.state.engine.public(app.state.engine.action(sid, action))
+
+    @app.get('/api/sessions/{sid}/activity')
+    async def activity(sid: str, after: int = 0):
+        app.state.store.get(sid)
+        return app.state.store.events(sid, after)
+
+    @app.get('/api/sessions/{sid}/events')
+    async def events(sid: str, request: Request, after: int = 0):
+        app.state.store.get(sid)
+        try:
+            cursor = int(request.headers.get('last-event-id', after))
+        except ValueError:
+            raise HTTPException(400, 'Invalid event cursor')
+
+        async def stream():
+            nonlocal cursor
+            ticks = 0
+            stopping = app.state.shutdown_requested
+            while not await request.is_disconnected():
+                if stopping.is_set():
+                    yield 'event: shutdown\ndata: {"message":"Server is stopping. Saved progress is intact."}\n\n'
+                    return
+                batch = app.state.store.events(sid, cursor)
+                for event in batch:
+                    cursor = event['id']
+                    yield f'id: {cursor}\ndata: {json.dumps(event)}\n\n'
+                ticks += 1
+                if ticks % 20 == 0:
+                    yield ': heartbeat\n\n'
+                try:
+                    await asyncio.wait_for(stopping.wait(), timeout=.5)
+                except asyncio.TimeoutError:
+                    pass
+        return StreamingResponse(stream(), media_type='text/event-stream', headers={'X-Accel-Buffering': 'no'})
+
+    @app.get('/api/sessions/{sid}/export')
+    async def export(sid: str):
+        state = app.state.store.get(sid)
+        buffer = io.BytesIO()
+        aliases = {'design.md': 'review_design.md', 'acceptance.md': 'review_acceptance.md', 'one-pager.md': 'review_one-pager.md'}
+        names = {d['name'] for d in state['drafts']}
+        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for original, draft in zip(state['documents'], state['drafts']):
+                # Keep snapshot bytes exact. Export aliases as copies to preserve original links.
+                archive.writestr(draft['name'], draft['content'])
+                archive.writestr('originals/' + original['name'], original['content'])
+                diff = ''.join(difflib.unified_diff(original['content'].splitlines(True), draft['content'].splitlines(True), fromfile='original/' + original['name'], tofile=draft['name']))
+                archive.writestr('diffs/' + draft['name'] + '.diff', diff)
+            for alias, target in aliases.items():
+                if alias not in names and target in names:
+                    archive.writestr(alias, next(d['content'] for d in state['drafts'] if d['name'] == target))
+            archive.writestr('decisions.json', json.dumps({'answers': state['answers'], 'findings': state['findings'], 'edits': state['edits']}, indent=2))
+            archive.writestr('generation-usage.json', json.dumps(app.state.engine.public(state)['usage_history'], indent=2))
+            archive.writestr('review.json', json.dumps({'current': state['review'], 'history': state['reviews'],
+                                                       'previous_rounds': state.get('previous_rounds', []),
+                                                       'acceptances': state['acceptances'], 'missing_references': state['missing_links'], 'provider': state['provider']}, indent=2))
+            all_events, cursor = [], 0
+            while batch := app.state.store.events(sid, cursor):
+                all_events.extend(batch)
+                cursor = batch[-1]['id']
+            archive.writestr('activity.jsonl', '\n'.join(json.dumps(e) for e in all_events))
+            archive.writestr('EXPORT_README.txt', 'Draft artifacts unless review.json records acceptance of the current version.\nUnavailable references are listed in review.json; they were not inspected.\nMarkdown alias copies preserve the fixture’s original relative links.\n')
+        return Response(buffer.getvalue(), media_type='application/zip', headers={'Content-Disposition': f'attachment; filename="proposal-{sid[:8]}.zip"'})
+
+    @app.get('/')
+    async def index():
+        return FileResponse(STATIC / 'index.html')
+
+    app.mount('/static', StaticFiles(directory=STATIC), name='static')
+    return app
+
+
+app = create_app()
