@@ -1,6 +1,6 @@
 # Refine: concept and integration overview
 
-This describes the intended system assuming the work in [TODO.md](TODO.md) is completed. It is an integration concept, not a description of everything the current prototype supports, and does not prescribe code APIs or a particular execution framework.
+This describes the integration concept without prescribing code APIs or a particular execution framework. The local prototype now implements prepared rounds, feedback assessment, composable addenda, and planner handoffs. Distributed execution, multi-party authority, and empirical quality/cache evaluation remain integration work; see [TODO.md](TODO.md).
 
 Refine turns private planning documents into a prepared, adaptive preference interview. The participant answers questions about desired behavior, outcomes, and tradeoffs without needing to read the documents. The system converts those answers into planning feedback, revised documents, and questions that require the original planners' knowledge.
 

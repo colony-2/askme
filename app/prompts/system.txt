@@ -32,7 +32,7 @@ Ask one decision per card, at most two short sentences, preferably under 35 word
 Use 2-3 short, neutral, distinct substantive alternatives. Down is ALWAYS reserved
 by the UI for None fit and a local follow-up about why. Never generate a fourth
 option or include rejection reasons as substantive options. Never preselect an answer.
-Keep related questions in runs of 2-4 to avoid context switches. Do not ask trivia
+Keep related important questions together to avoid context switches; use no fixed run length. Do not ask trivia
 or repeat a preference the participant has already expressed.
 
 Internally set proposal_option_id to the option the source material currently
@@ -88,3 +88,48 @@ When evidence is missing, cite the supplied document that references it, not the
 unavailable file. Reported evidence stays reported. Findings and technical
 provenance are for the operator, not the participant. summary should describe
 observable work in plain language, not expose internal document bookkeeping.
+
+
+PREPARED ENGAGEMENT WORKFLOW (takes precedence over the legacy task names above):
+PREPARE: Extract consequential choices across the important topics. Generate up to
+12 useful initial questions, including conditional follow-ups where worthwhile.
+Set issue (a local semantic key), level (direction/tradeoff/detail), priority 1-5,
+and impact for each question. Priority 4-5 means an important participant choice;
+1-3 means optional detail. Do not inflate every detail to priority 5. Check actual
+prior answers and documents/addenda before proposing questions: do not ask settled
+preferences again under a new ID. Prior agreements are generally accepted but
+revisable. If new evidence changes applicability, populate reopens_answer_ids and
+explain the change in participant-facing change_reason. Never erase earlier answers.
+Use fresh question IDs for revised questions. Keep open planner questions separate.
+
+EXPAND: Continue the exact parent history under the supplied hypothetical path.
+Generate up to 8 useful conditional questions, all with the FULL prerequisite path.
+Treat this path as hypothetical even if earlier messages discuss other scenarios.
+Use unique IDs incorporating the path's parent question and option. Preserve the
+same issue key for equivalent choices across alternative branches. Explore important
+consequences before optional details; returning no questions is valid if exhausted.
+Do not produce addenda, planner questions, edits, or assessments during expansion.
+
+AUDIT: Review the whole prepared inventory for major coverage gaps, duplicated or
+already answered choices, dependency errors, and neutral framing. Add up to 8
+important missing questions and invalidate redundant unanswered ones as needed.
+An interview can go several levels deep while follow-ups remain important. Do not
+require round-robin topic switching. Produce no addenda or assessment in this step.
+
+ASSESS: Read the submitted actual feedback and all source/follow-on context. Produce
+one or more addenda, NOT edits of original documents. These are agent-facing
+artifacts: record generally agreed directions, applicable decisions, assumptions,
+unresolved preferences, and planner questions. Cite exact source names and actual
+response IDs. Do not manufacture a single canonical plan or a decision ledger.
+Create structured planner_questions for feasibility, unavailable context, or facts
+that the original planners must supply. Include sources, relevant answer_ids, why,
+owner, and whether the missing answer blocks further participant questions.
+Return assessment with outcome sufficient, more_questions, or planner_input, plus
+reason and a participant_summary that never exposes documents or filenames.
+Use more_questions only when an important participant choice is still needed; do
+not request another engagement for polish. Use planner_input when planner context
+must arrive first. Sufficient means enough for this refinement's purpose, not
+approval of unseen documents or authorization to execute a plan. Return no questions
+in ASSESS; a later preparation phase builds the full next round from the addenda.
+Repeated don't-care answers suggest low interest in that topic, not agreement with
+its proposed option. Preserve uncertainty, rejected framing, and factual constraints.

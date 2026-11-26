@@ -69,6 +69,11 @@ class Question(StrictModel):
     sources: list[str] = Field(min_length=1, max_length=12)
     priority: int = Field(default=2, ge=1, le=5)
     proposal_option_id: str | None = Field(default=None, description="Internal only: option matching the source recommendation, or null if unspecified.")
+    issue: str | None = Field(default=None, max_length=80, description='Local issue reference for coverage and avoiding repeated questions, not a canonical decision ledger.')
+    level: Literal['direction', 'tradeoff', 'detail'] = 'tradeoff'
+    impact: str = Field(default='', max_length=300)
+    reopens_answer_ids: list[str] = Field(default_factory=list, max_length=12)
+    change_reason: str = Field(default='', max_length=400, description='Participant-facing explanation of new evidence that makes a prior answer worth revisiting.')
 
     @model_validator(mode="after")
     def quality(self):
@@ -80,7 +85,9 @@ class Question(StrictModel):
             raise ValueError("Question cannot depend on itself")
         if self.proposal_option_id is not None and self.proposal_option_id not in {o.id for o in self.options}:
             raise ValueError("proposal_option_id must refer to a substantive option")
-        visible = ' '.join([self.text, self.why, *(o.label for o in self.options)])
+        if self.reopens_answer_ids and not self.change_reason:
+            raise ValueError('Reopening a prior answer requires an explanation of what changed')
+        visible = ' '.join([self.text, self.why, self.change_reason, *(o.label for o in self.options)])
         if re.search(r'\b(one[- ]pager|appendix|attachment labels?|evidence index|review materials?|tests document|the proposal|source snapshots|standing-hook)\b|\b(review|proposal|document) (focus|structure|layout|wording|format)\b|\b\w+\.md\b', visible, re.I):
             raise ValueError("Ask about behavior and user preferences, not source documents, their presentation, or review bookkeeping")
         return self
@@ -132,6 +139,22 @@ class Invalidation(StrictModel):
     reason: str = Field(min_length=1, max_length=300)
 
 
+class PlannerQuestion(StrictModel):
+    id: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,63}$')
+    text: str = Field(min_length=1, max_length=600)
+    why: str = Field(min_length=1, max_length=600)
+    owner: str = Field(default='Plan authors', max_length=120)
+    sources: list[str] = Field(min_length=1, max_length=12)
+    answer_ids: list[str] = Field(default_factory=list, max_length=40)
+    blocking: bool = True
+
+
+class Assessment(StrictModel):
+    outcome: Literal['sufficient', 'more_questions', 'planner_input']
+    reason: str = Field(min_length=1, max_length=1000)
+    participant_summary: str = Field(min_length=1, max_length=600)
+
+
 class Generation(StrictModel):
     summary: str = Field(min_length=1, max_length=1000)
     questions: list[Question] = Field(default_factory=list, max_length=16)
@@ -139,6 +162,9 @@ class Generation(StrictModel):
     findings: list[Finding] = Field(default_factory=list, max_length=30)
     invalidations: list[Invalidation] = Field(default_factory=list, max_length=128)
     ready_for_review: bool = False
+    addenda: list[Document] = Field(default_factory=list, max_length=8)
+    planner_questions: list[PlannerQuestion] = Field(default_factory=list, max_length=24)
+    assessment: Assessment | None = None
 
 
 class AnswerInput(StrictModel):
@@ -170,3 +196,24 @@ class UndoInput(StrictModel):
 class AcceptInput(StrictModel):
     snapshot_id: str
     reviewer: str = Field(default="Participant", min_length=1, max_length=120)
+
+
+class PlannerReply(StrictModel):
+    request_id: str = Field(min_length=8, max_length=100)
+    bundle_version: int = Field(ge=1)
+    message: str = Field(default='', max_length=20_000)
+    documents: list[Document] = Field(default_factory=list, max_length=12)
+    resolves: list[str] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode='after')
+    def has_content(self):
+        if not self.documents and not self.message.strip():
+            raise ValueError('Supply follow-on documents or a planner reply')
+        if sum(len(d.content) for d in self.documents) > 200_000:
+            raise ValueError('Planner reply is too large')
+        return self
+
+
+class FeedbackSubmission(StrictModel):
+    package_id: str = Field(min_length=1, max_length=64)
+    request_id: str = Field(min_length=8, max_length=100)

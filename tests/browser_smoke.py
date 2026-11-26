@@ -36,6 +36,8 @@ def main():
                 assert {'left':x<cx and abs(y-cy)<2,'right':x>cx and abs(y-cy)<2,
                         'up':y<cy and abs(x-cx)<2,'down':y>cy and abs(x-cx)<2}[direction], (direction,b,center)
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        calls_before = snapshot()['calls']
+        assert snapshot()['phase'] == 'ready'
         spatial_check()
         page.screenshot(path=str(output / 'question-mobile.png'),full_page=True)
         for width in [320,1280]:
@@ -52,7 +54,7 @@ def main():
             assert snapshot()['answers'][-1]['method'] == 'keyboard'
             page.click('#undo-button')
             expect(page.locator('#question-title')).to_have_text(opening)
-        for direction, reason in [('down','dont_care'), ('right','wrong_framing'), ('up','missing_option')]:
+        for direction, reason in [('down','dont_care'), ('left','wrong_framing'), ('up','missing_option')]:
             page.locator('#swipe-zone').focus()
             page.keyboard.press('ArrowDown')
             expect(page.locator('#question-title')).to_have_text('What doesn’t fit?')
@@ -69,7 +71,7 @@ def main():
         assert snapshot()['counts']['answered'] == 0
         page.locator('#swipe-zone').focus()
         page.keyboard.press('ArrowDown')
-        page.keyboard.press('ArrowLeft')
+        page.keyboard.press('ArrowRight')
         expect(page.locator('#response-text')).to_be_visible()
         response = 'Keep scheduled jobs running, but ask about each manual job. <b>Exact words</b>'
         page.fill('#response-text', response)
@@ -173,35 +175,41 @@ def main():
         assert 'document' not in text and '.md' not in text
         page.click('[data-tab="questions"]')
         page.locator('[data-direction="down"]').click()
-        page.locator('[data-direction="left"]').click()
+        page.locator('[data-direction="right"]').click()
         page.fill('#response-text', response)
         page.select_option('#response-reason', 'missing_option')
         page.click('#response-form button[type="submit"]')
         expect(page.locator('#response-form')).not_to_be_visible()
         page.click('#review-mobile')
-        expect(page.locator('#review-dialog')).to_be_visible(timeout=20000)
-        expect(page.locator('#accept-button')).to_be_enabled()
-        expect(page.locator('.participant-response')).to_have_text(response)
-        assert page.locator('.participant-response b').count() == 0
-        expect(page.locator('#reviewer')).not_to_be_visible()
-        assert not page.locator('#review-content .document').count()
-        assert 'document' not in page.locator('#review-dialog').inner_text().lower()
-        page.click('#accept-button')
-        expect(page.locator('.accepted')).to_contain_text('preferences are confirmed')
-        page.screenshot(path=str(output/'preferences-mobile.png'),full_page=True)
-        # Operator mode retains internal synthesis and export without adding it to participant flow.
+        expect(page.get_by_role('heading',name='Your part is done for now')).to_be_visible(timeout=20000)
+        assert snapshot()['phase']=='waiting_planners'
+        assert snapshot()['calls']==calls_before+1  # Only explicit handoff generated.
+        assert any(a['kind']=='feedback' for a in snapshot()['artifacts'])
+        assert 'document' not in page.locator('#question-host').inner_text().lower()
+        page.screenshot(path=str(output/'handoff-mobile.png'),full_page=True)
+        # Operator can provide follow-on documents and return to the same participant.
         page.goto(base+'/?setup=1#'+sid)
-        expect(page.locator('#review-dialog')).to_be_visible()
-        expect(page.locator('#export-review')).to_be_visible()
-        expect(page.locator('#review-content .document').first).to_be_visible()
-        with page.expect_download() as download:
-            page.click('#export-review')
-        assert download.value.suggested_filename.endswith('.zip')
-        page.click('#continue-button')
         page.click('[data-tab="documents"]')
-        expect(page.locator('#document-list .document').first).to_be_visible()
+        expect(page.locator('#artifact-list .document').first).to_be_visible()
+        expect(page.locator('input[name="resolves"]').first).to_be_visible()
+        page.locator('input[name="resolves"]').first.check()
+        page.evaluate('refresh()')
+        expect(page.locator('input[name="resolves"]').first).to_be_checked()
+        with page.expect_download() as download:
+            page.click('#export-artifacts')
+        assert download.value.suggested_filename.endswith('.zip')
+        page.fill('#planner-message','Keeping jobs running is infeasible with the chosen widget.')
+        page.locator('#planner-files').set_input_files({'name':'constraints.md','mimeType':'text/markdown',
+            'buffer':b'The widget cannot keep jobs running while hidden. Choose a different behavior.'})
+        page.click('#planner-submit')
+        page.click('[data-tab="questions"]')
+        expect(page.locator('.change-context')).to_be_visible(timeout=20000)
+        assert snapshot()['answers'][0]['option_id']=='keep_running'
+        assert snapshot()['round_number']>=2
+        assert any(a['kind']=='planner_document' for a in snapshot()['artifacts'])
+        page.screenshot(path=str(output/'follow-on-mobile.png'),full_page=True)
         assert not errors,errors
-        print('Browser checks passed: participant separation, spatial layout, reserved down rejection, reason selection, typed draft recovery, usage totals/repairs/unknowns, keyboard/touch, undo, confirmation, operator export; no JS errors.')
+        print('Browser checks passed: participant separation, spatial layout, reserved down rejection, reason selection, typed draft recovery, usage totals/repairs/unknowns, keyboard/touch, undo, prepared rounds, planner replies, revised choices, operator export; no JS errors.')
         browser.close()
 
 

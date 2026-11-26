@@ -19,6 +19,7 @@ from app.store import Store
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
     monkeypatch.setenv('DEMO_DELAY', '0')
+    monkeypatch.setenv('MAX_LLM_CALLS', '40')
     store = Store(tmp_path / 'test.sqlite3')
     result = Engine(store)
     yield result
@@ -27,6 +28,11 @@ def engine(tmp_path, monkeypatch):
 
 def bootstrap(engine):
     state = engine.create(NewSession())
+    # Retain regression coverage for archived v2 sessions and their merge rules.
+    # Prepared v3 workflow behavior is exercised in test_rounds.py.
+    state['workflow_version'] = 2
+    state['phase'] = 'ready'
+    engine.store.save(state)
     asyncio.run(engine.run_job(state['id'], 'bootstrap'))
     state = engine.store.get(state['id'])
     assert not state['error'], state['error']

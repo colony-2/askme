@@ -62,6 +62,14 @@ input,select,textarea {
 textarea { resize: vertical; border: 1px solid var(--line); }
 .rejection-context { color: var(--muted); font-size: 15px; margin-bottom: 12px; }
 .participant-response { white-space: pre-wrap; overflow-wrap: anywhere; }
+.coverage-panel { background: #edf6f2; border: 1px solid #b9d9cc; border-radius: 12px; padding: 16px; margin-bottom: 18px; }
+.coverage-panel details { margin-top: 10px; font-size: 14px; }
+.coverage-panel summary { cursor: pointer; min-height: 32px; }
+.coverage-issue { padding-top: 10px; border-top: 1px solid #cfdfd7; }
+.change-context { background: #fff4de; padding: 12px; border-radius: 10px; font-size: 15px; }
+.handoff-note { color: var(--muted); font-size: 13px; text-align: right; }
+#planner-form { padding: 20px; background: white; border: 1px solid var(--line); border-radius: 12px; }
+#planner-form input[type=checkbox] { width: auto; min-height: auto; margin-right: 8px; }
 .decision-board [data-option=none_fit] { background: #f3f5f8; }
 select {
   appearance:none;
@@ -1065,4 +1073,17 @@ body.operator-mode .participant-only {
   .drag-caption {
     font-size: 11px;
   }
+}
+
+/* Keep the participant's stop control reachable on a phone. */
+@media (max-width: 800px) {
+  #questions-view { padding-bottom: 76px; }
+  .flow-footer {
+    position: fixed; bottom: max(10px, env(safe-area-inset-bottom));
+    left: 12px; right: 12px; z-index: 5; margin: 0;
+    border: 1px solid var(--line); border-radius: 12px;
+    background: white; box-shadow: 0 4px 20px #172b3b18;
+  }
+  #review-mobile { color: var(--accent); }
+  #toast { bottom: 74px; }
 }

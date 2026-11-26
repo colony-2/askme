@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from .models import Generation
 from .diagnostics import current_trace, safe_endpoint, write_trace
 from .usage import UsageRecorder
+from .prefixes import root_messages, request_messages, explicit_cache, text_message, stable_json
 
 
 class ProviderError(Exception):
@@ -25,18 +26,18 @@ class APIProvider:
         if not key or not model:
             raise ProviderError('Set LLM_API_KEY and LLM_MODEL on the server, then retry.')
         base = os.getenv('LLM_BASE_URL', 'https://api.openai.com/v1').rstrip('/')
-        system = Path(__file__).with_name('prompts').joinpath('system.txt').read_text()
-        messages = [
-            {'role': 'system', 'content': system + '\nJSON schema:\n' + json.dumps(Generation.model_json_schema())},
-            {'role': 'user', 'content': kind.upper() + '\n' + json.dumps(context)},
-        ]
+        messages = context.get('_history') or (root_messages(context) + [text_message('user', kind.upper())])
+        messages = list(messages)
+        cache = explicit_cache(model, base)
         accounting = UsageRecorder(model)
         async with httpx.AsyncClient(timeout=float(os.getenv('LLM_TIMEOUT', '120'))) as client:
             # One bounded repair attempt. No raw provider body or credentials in errors.
             for attempt in range(2):
                 content = None
-                payload = {'model': model, 'messages': messages,
+                payload = {'model': model, 'messages': request_messages(messages, cache),
                            'response_format': {'type': 'json_object'}}
+                if cache:
+                    payload['prompt_cache_options'] = {'mode': 'explicit', 'ttl': '30m'}
                 write_trace(f'request-{attempt + 1:02}.json', endpoint=safe_endpoint(base + '/chat/completions'),
                             attempt=attempt + 1, body=payload)
                 accounting.start()
@@ -67,7 +68,7 @@ class APIProvider:
                     content = body['choices'][0]['message']['content']
                     output = Generation.model_validate_json(content)
                     accounting.mark('complete')
-                    return output, accounting.snapshot()
+                    return output, accounting.snapshot() | {'_conversation': messages + [text_message('assistant', content)]}
                 except (ValueError, KeyError, IndexError, TypeError) as exc:
                     accounting.mark('invalid_output')
                     trace = current_trace.get()
@@ -93,6 +94,8 @@ def question(qid, topic, text, labels, sources, *, requires=None, kind='preferen
 class DemoProvider:
     """A scripted preference interview about cell archiving, without model calls."""
     async def generate(self, kind, context):
+        if kind in ('prepare', 'audit', 'assess'):
+            return await self.prepared(kind, context)
         await asyncio.sleep(float(os.getenv('DEMO_DELAY', '1.2')))
         docs = context['documents']
         sources = [d['name'] for d in docs]
@@ -185,3 +188,59 @@ class DemoProvider:
                                               'model': 'scripted-demo', 'input_tokens': 0,
                                               'cached_input_tokens': 0, 'output_tokens': 0,
                                               'http_requests': 0, 'usage_attempts': [], 'usage_missing': {}}
+
+
+    async def prepared(self, kind, context):
+        """Scripted rounds exercise handoffs and continuity without claiming analysis."""
+        sources = [d['name'] for d in context['documents']]
+        answers = context.get('answers', [])
+        output = {'summary': 'Prepared round updated.'}
+        if kind == 'prepare':
+            generated, _ = await self.generate('bootstrap', context)
+            selected = {a.get('issue', a['question_id']) for a in answers if a['active']}
+            qs = []
+            for q in generated.questions:
+                q.issue = q.id
+                q.level = 'direction' if q.id in ('archive_behavior', 'delivery_scope') else 'tradeoff'
+                q.priority = 5 if q.id in ('archive_behavior', 'delivery_scope') else 4 if q.id == 'archive_visibility' else 3
+                q.impact = q.why
+                if q.issue not in selected:
+                    qs.append(q.model_dump())
+            if context.get('planner_replies') and answers:
+                original = next((a for a in answers if a['question_id'] == 'archive_behavior'), None)
+                if original and not any(a['question_id'].startswith('reconsider_archive_') for a in answers):
+                    q = question('reconsider_archive_' + str(context.get('round', 2)), 'What archiving means',
+                                 'Would you change the earlier job behavior to accommodate the new constraints?',
+                                 [('keep', 'Keep my earlier preference'), ('change', 'Adjust the behavior')], sources,
+                                 why='This practice follow-up demonstrates reconsidering a choice after planner input.', priority=5)
+                    q.update(issue='archive_behavior', level='direction', reopens_answer_ids=[original['id']],
+                             change_reason='The planners supplied follow-on context that may affect this choice.')
+                    qs.insert(0, q)
+            output.update(questions=qs)
+        elif kind == 'audit':
+            await asyncio.sleep(float(os.getenv('DEMO_DELAY', '1.2')))
+            output['summary'] = 'The practice question package is ready.'
+        else:
+            await asyncio.sleep(float(os.getenv('DEMO_DELAY', '1.2')))
+            rejected = [a for a in answers if a['option_id'] == 'none_fit']
+            prior_replies = context.get('planner_replies', [])
+            open_questions = [q for q in context.get('planner_questions', []) if q['status'] == 'open' and q['blocking']]
+            outcome = 'planner_input' if (rejected and not prior_replies) or open_questions else 'more_questions' if context.get('coverage', {}).get('important_remaining', 0) else 'sufficient'
+            if rejected and not prior_replies:
+                output['planner_questions'] = [dict(id='clarify_alternatives', text='Which alternatives or assumptions should change in light of the participant’s rejected choices?',
+                    why='The participant rejected the available framing; the plan authors can supply context and feasible alternatives.',
+                    sources=sources, answer_ids=[a['id'] for a in rejected], blocking=True)]
+            lines = ['# Refinement findings', '', 'Scripted practice output; the API mode supplies substantive analysis.', '',
+                     '## Generally agreed directions and unresolved responses', '']
+            for a in answers:
+                lines.append(f"- {a['question_text']} **{a['label']}** (response {a['id']})")
+                if a.get('response_text'):
+                    lines.append('  Participant explanation: ' + a['response_text'])
+            lines += ['', 'Prior agreements remain revisable when follow-on evidence changes their suitability.']
+            output.update(addenda=[dict(name='findings.md', content='\n'.join(lines))], assessment=dict(outcome=outcome,
+                reason='Scripted assessment uses important-choice coverage and unresolved framing.',
+                participant_summary={'planner_input':'Your feedback is saved. The planners need to clarify some alternatives.',
+                                     'more_questions':'Your feedback is saved. Another round will focus on important open choices.',
+                                     'sufficient':'Your main preferences are clear. No more important questions are needed in this practice round.'}[outcome]))
+        return Generation.model_validate(output), {'model':'scripted-demo', 'input_tokens':0, 'cached_input_tokens':0,
+                                                   'output_tokens':0, 'http_requests':0, 'usage_attempts':[], 'usage_missing':{}}

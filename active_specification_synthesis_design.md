@@ -1,6 +1,6 @@
 # Active specification synthesis: preference elicitation
 
-Revised 2026-11-26 after the first implementation exposed a mistaken document-review framing.
+Revised 2026-11-26 for prepared engagement rounds, composable artifacts, and planner continuity.
 
 ## 1. Purpose
 
@@ -79,29 +79,27 @@ The answers occupy the positions their gestures and keys select:
 
 The question sits above this arrangement so it stays readable on a phone. Two options occupy left/right; a third adds up; down always opens rejection. No fourth substantive alternative is allowed. Buttons do not move while the participant considers the card. Tapping any answer is equivalent to dragging toward it or pressing the corresponding arrow key.
 
-The rejection follow-up keeps the original question visible. Left selects “Let me type / another reason,” right “The question is framed wrong,” up “An option is missing,” and down “I don’t care.” The text form offers Not sure and Not applicable as well as the other reason categories. Typed responses are limited to 2,000 characters. A reason and any text commit together as one answer; opening or cancelling the follow-up commits nothing. Draft text survives reload in the same tab. The actual reason and words are passed to the model and shown during confirmation.
+The rejection follow-up keeps the original question visible. Left selects “The question is framed wrong,” right “Let me type / another reason,” up “An option is missing,” and down “I don’t care.” The text form offers Not sure and Not applicable as well as the other reason categories. Typed responses are limited to 2,000 characters. A reason and any text commit together as one answer; opening or cancelling the follow-up commits nothing. Draft text survives reload in the same tab. The actual reason and words are passed to the model and shown among saved choices.
 
 Use a dedicated drag target, highlight the candidate selection, and commit only when the pointer is released beyond a deliberate threshold in an unambiguous direction. Short and diagonal drags cancel. Directional keys work from the drag target or answer controls; held-key repeat must not answer successive cards. Undo remains visible.
 
 Keep normal page and explanation scrolling outside the gesture target. Use large touch targets, readable text, focus indicators, screen-reader labels, and reduced-motion support. Test geometry and behavior at phone and desktop widths rather than merely decorating a conventional list with arrows.
 
-## 6. Topic continuity
+## 6. Topic continuity and importance
 
-Prefer runs of two to four related questions. Explore what archiving means before jumping to delivery timing. Switch naturally when a topic is resolved or no longer relevant; give a short topic label. Topic boundaries and four-answer processing batches are independent.
+Generation assigns each question a local issue key, topic, level (direction/tradeoff/detail), importance 1–5, impact, and prerequisites. Issue keys support coverage and deduplication; they are derived aids, not a canonical decision ledger.
 
-Urgent contradictions or a change of direction can interrupt a run. Topic continuity must not preserve irrelevant questions or exclude important topics indefinitely. Avoid showing a fixed total such as “question 7 of 100”; most candidates may never be asked.
+Selection weights importance first (four points per priority level), adds two for the current topic, one for an uncovered topic, and two/one/zero for direction/tradeoff/detail. Comparable important questions stay together; materially more important uncovered questions win. Depth alone does not reduce importance. No fixed run length or round-robin traversal is imposed.
 
-## 7. Prefetch branches
+At least three indifferent responses comprising 60% of a topic's responses deprioritize optional detail. Important choices remain available, and the participant can reopen details. These starting weights and thresholds require participant evaluation. Don't care remains delegation, never agreement with the recommendation.
 
-Maintain a small ready queue backed by a larger conditional pool. Reserve at least half the call budget for actual-answer processing. By default allow four speculative jobs before any answers, releasing another for every two real answers; this allowance and the pool size are configurable. An idle session must not consume all processing capacity filling hypothetical branches. Discard reconciliation questions as well as edits when newer answers make their snapshot stale; discard prefetched branches contradicted by actual answers.
+## 7. Prepare before engagement
 
-The generation cycle:
-
-1. Bootstrap up to eight useful questions, without waiting for a huge bank.
-2. In the background, ask what follow-ups would help under possible answers.
-3. Store each conditional question with its full prerequisite path.
-4. Activate matching branches locally as real answers arrive.
-5. Reconcile actual answers approximately four at a time, revising internal state and preparing more useful questions.
+1. Freeze the context bundle: original documents, prior addenda, planner replies, and actual responses.
+2. Generate broad initial coverage, then explore hypothetical paths recursively. Each question includes its complete prerequisite path.
+3. Store immutable parent transcripts. Siblings share their parent prefix; deeper descendants share full ancestry. Documents and recent ancestor results receive cache boundaries on supported models.
+4. Audit coverage and duplicates, validate dependencies and provenance, and publish the question package.
+5. Run the interview entirely locally. Matching real answers activate branches; rejected framing defers the affected topic. No background model requests run during engagement.
 
 For example:
 
@@ -112,60 +110,41 @@ What should happen to jobs when a cell is archived?
 └─ Pause all jobs → Which work must resume automatically after restoration?
 ```
 
-Speculative answers never enter the real preference model, change the proposal, or count as confirmation. The model may iteratively expand branches, but the prototype limits depth and width rather than constructing a full exponential tree.
+The bank target defaults to 64, cap 256, and path depth 3. All substantive options can be explored. Exploration may finish below target when useful branches are exhausted. Limits are configurable, and there is no default generation-call budget. Unused questions are expected overhead; human engagement rounds matter more than speculative token efficiency.
 
-Starting defaults: ready target eight, reconcile threshold four, background pool target 64, cap 128, depth two, expansion of up to two substantive options at a time. The pool may grow to hundreds in experiments if that reduces actual waiting enough to justify cost. These are tuning parameters, not established optima. The current implementation stores fully written candidates; a separate cheap inventory of question intents can come later.
+Cache reuse reduces repeated processing, not retransmission. Correctness and restart recovery depend on persisted histories, not a provider cache remaining available. Live cache hits and retention must be measured with the selected model.
 
-## 8. State, synthesis, and stale results
+## 8. Feedback and composable outputs
 
-Keep sources, actual answers, speculative branches, internal draft changes, and preference confirmation separate. SQLite stores session state, immutable answer events, superseding/undo information, generation jobs, and operational events.
+“Use my feedback” freezes an immutable response snapshot and releases the participant immediately. Assessment produces refinement addenda and one of three outcomes: enough clarity, another important question round, or waiting for planner input. Optional polish does not justify another required engagement.
 
-Questions carry stable IDs, source references, dependency predicates, a version, and the internal recommended option. Source references exist for the operator, not for presentation to the participant. Findings support multiple source filenames; legacy semicolon-separated findings are parsed without dropping citations.
+Keep original plans, question packages, exact responses, interpretations, open questions, and planner replies separate and linked. Output may be original documents plus several addenda; no consolidated plan or central decision ledger is required. Agent consumers receive generally accepted directions as revisable context, with explanations for later changes.
 
-Each generation job takes a real-answer watermark and an epoch. A late result cannot overwrite newer answers. Edits require real-answer provenance and an exact match against the current source passage. Undo rebuilds affected synthesis, retains appropriate earlier questions, and invalidates obsolete in-flight results.
+Planner questions identify what is missing, why it matters, source/response provenance, owner, and blocking status. Operator replies and follow-on documents resume preparation with earlier answers retained. Prior settled issue keys and matching question wording are suppressed locally; model preparation also checks semantic equivalence and applicability. Questions reopening affected choices require earlier answer references and a visible explanation of what changed. Concrete revised responses supersede affected earlier answers and dependent responses while preserving history; undo restores them.
 
-Model reconciliation may retire irrelevant unanswered questions. Local dependency checks activate and disable branches between model calls. A missing or stale dependency can still escape model detection, so large changes of direction warrant conservative revalidation.
+Version checks and epochs prevent stale generation from publishing over changed input. Preparation substeps and transcripts survive restart. Answer, feedback, and planner submissions are deduplicated. A provider request interrupted before its result is saved may still cost tokens again on retry.
 
-Edits are internal outputs driven by substantive preferences. A source requirement and its associated acceptance criteria should change together. Purely editorial work is not a reason to question the participant. Preserve source files; export revised artifacts separately.
+## 9. Visible progress and shutdown
 
-## 9. Latency and visible progress
+The participant sees preparation, readiness, saved feedback, assessment, and planner-waiting states. During a round, coverage describes important choices still open rather than a fraction of the bank answered. It distinguishes clear preference, delegation, uncertainty, rejected framing, changed context, and inapplicability. Coverage is provisional; assessment can find new gaps.
 
-Use one reconciliation job and at most one speculative job per session, with a global concurrency bound. Real answers take priority over speculative expansion. Trigger early reconciliation for framing rejection, consequential scope changes, depletion, or an idle partial batch. Finishing includes every saved answer.
+Operators can inspect artifacts, generation cycles, input/cached/output tokens, repairs, unknown usage, and failure traces. Optional traces preserve exact requests and results with known API keys redacted. `--log-file` writes operational logs directly without a shell pipeline.
 
-For generation latency `L`, average answer time `T`, and `R` eligible questions remaining, one pause is hidden roughly when `L < R × T`. Sustained generation must also keep up with answer consumption and invalidation. A large dormant pool does not guarantee an eligible next question.
+The launcher stops streams and cancels model requests before HTTP draining. A six-second wall-clock deadline also bounds cancellation-resistant cleanup; a second interrupt exits immediately. Tests cover an open SSE stream, blocked HTTP request, logging pipeline, and forced deadline. Saved progress recovers on restart.
 
-When no useful question is ready, say so rather than asking filler. Participants see factual, plain-language progress such as saving a choice or preparing a related situation. Operators can inspect job IDs, model requests, watermarks, tokens, branch activation, errors, and document edits.
+## 10. Completion and later refinement
 
-Opt-in traces under `LLM_DEBUG_DIR` preserve full context, API request and response bodies, parsed output, and validation errors, with known API keys redacted. The local launcher closes event streams and cancels generation before HTTP draining so Ctrl-C does not hang on an endless SSE response.
+Sufficient clarity means enough preference information for this refinement's purpose. It does not approve unseen documents, establish external facts, or authorize execution. The participant can inspect saved choices, stop early, or voluntarily continue details.
 
-## 10. Completion means confirming preferences
-
-The participant can stop and check their choices at any time. The summary contains what they actually selected, with uncertainty and delegation distinguished. They can confirm that this reflects what they want or continue answering.
-
-This confirmation does not approve unseen documents, validate external agreements, or authorize execution. A preference that conflicts with the current proposal is still a legitimate preference to confirm. Internal contradictions and technical feasibility remain operator concerns and may motivate further substantive questions.
-
-Confirmation binds the exact answer snapshot and version. Internal document hashes preserve provenance, but are not presented as documents the participant has reviewed. Later choices create a new snapshot; historical confirmations remain historical.
-
-Older document-review rounds are retained in audit history and excluded from the new preference model. Their cached editorial cards are discarded when starting the new interview policy, so existing sessions do not keep serving the wrong questions.
+When new planner evidence undermines an earlier choice, revisit only the affected decisions with an explanation. Preserve unrelated preferences and original responses. The [integration overview](refine_integration_overview.md) describes the widget/feasibility example and durable artifact boundaries.
 
 ## 11. Implementation and validation
 
-Use Python/FastAPI, Pydantic, SQLite, and buildless HTML/CSS/JavaScript. The local app has a Chat Completions JSON adapter and a deterministic practice provider. The practice provider demonstrates a domain interview and records preferences; it does not claim to perform a complete model-driven rewrite.
+Python/FastAPI, Pydantic, SQLite, and buildless HTML/CSS/JavaScript support rapid iteration. The scripted provider exercises the lifecycle without claiming semantic analysis. The real adapter uses Chat Completions JSON mode and validates model output. One generation job runs per session, with at most two across sessions.
 
-Check these invariants:
+Tests cover local routing without model calls, importance versus topic continuity, reversible indifference, planner waiting/replies, affected-answer reopening, immutable artifacts, restart checkpoints, recursive prefixes, usage accounting, dependency validation, and shutdown. Browser checks exercise spatial controls, touch/keyboard, typed draft recovery, handoff, planner context, and export.
 
-- Source recommendations lead to concrete behavior or tradeoff questions, never editorial requests.
-- A participant can finish without seeing source documents or filenames.
-- All four answer positions match mouse/touch and keyboard selection.
-- Not sure and Don't care never become inferred support for the recommendation.
-- Conditional branches activate only from real matching answers.
-- Undo and late results cannot silently change newer preferences.
-- Internal conflicts do not prevent someone from confirming their own desires.
-- Old editorial answers remain auditable without contaminating new preferences.
-- The operator can inspect and export synthesis, diagnostics, and provenance.
-- Ctrl-C exits with an open activity stream and a model call in progress.
-
-Measure decision relevance, question redundancy, topic switches, perceived effort, revisions, gesture mistakes, missed alternatives, downstream rework, queue depletion, prefetch hits, discarded tokens, and total waiting. Compare sequential querying, eight/four batching, and branch prefetch. Compare pool caps and tap/swipe modes independently. Fewer questions are useful only if important preferences are still discovered.
+Live-provider caching and human question-quality evaluation remain open. Measure engagement rounds, meaningful answers, consequential gaps, topic switches, fatigue, gesture errors, unused candidates, and actual token cost. Framework adapters and multi-party coordination are future integration work.
 
 ## 12. Relevant prior art
 

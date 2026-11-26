@@ -46,19 +46,19 @@
           <div class="answered-number"><span id="answered-count">0</span><small>decisions recorded</small></div>
           <div id="topic-list" class="topic-list"></div>
           <p class="overview-note">Each choice helps us understand what you want. Skip uncertainty, and change your mind whenever you need to.</p>
-          <button class="secondary full" id="review-button">Check my preferences</button>
-          <a class="text-link operator-only" id="export-side" href="#">Export current draft</a>
+          <button class="secondary full" id="review-button">Use my feedback</button>
+          <a class="text-link operator-only" id="export-side" href="#">Export artifact bundle</a>
         </aside>
         <div class="main-column">
           <nav class="view-tabs" aria-label="Review views"><button data-tab="questions" aria-selected="true">Questions</button><button class="operator-only" data-tab="documents" aria-selected="false">Documents <span id="edit-count"></span></button><button data-tab="activity" aria-selected="false">Activity</button><button data-tab="usage" aria-selected="false">Usage</button></nav>
           <section id="questions-view">
             <div id="error-panel" class="error-panel" role="alert" hidden><p id="error-text"></p><button class="secondary" id="retry-button">Retry generation</button></div>
-            <div id="question-host"></div>
-            <div class="flow-footer"><button id="undo-button" class="quiet">Undo last answer</button><button id="review-mobile" class="quiet">Check my preferences</button></div>
+            <div id="coverage-panel" class="coverage-panel" hidden><strong id="coverage-message"></strong><details><summary>How well defined is this?</summary><div id="coverage-detail"></div><details><summary>My saved choices</summary><div id="saved-answers"></div></details></details></div><div id="question-host"></div>
+            <div class="flow-footer"><button id="undo-button" class="quiet">Undo last answer</button><button id="review-mobile" class="quiet">Use my feedback</button></div><p class="handoff-note">Come back only if important questions remain.</p>
             <div class="status-line"><span class="status-indicator" id="status-indicator"></span><span id="status-text" role="status" aria-live="polite">Preparing questions</span></div>
             <div class="queue-note" id="queue-note"></div>
           </section>
-          <section class="operator-only" id="documents-view" hidden><div class="section-intro"><h2>Your evolving proposal</h2><p>Draft changes are tied to your answers. Original documents remain intact.</p></div><div id="document-list"></div></section>
+          <section class="operator-only" id="documents-view" hidden><div class="section-intro"><h2>Context and refinement artifacts</h2><p>Original sources, feedback, addenda, and planner exchanges remain separate and traceable.</p></div><div id="document-list"></div><h2>Refinement artifacts</h2><a id="export-artifacts" class="secondary" href="#">Export artifact bundle</a><div id="artifact-list"></div><h2>Planner handoff</h2><form id="planner-form"><div id="planner-list"></div><label for="planner-message">Planner reply / follow-on context</label><textarea id="planner-message" rows="5" maxlength="20000"></textarea><label for="planner-files">Follow-on Markdown documents</label><input id="planner-files" type="file" accept=".md,text/markdown" multiple><p class="field-hint">Prior agreements are retained as revisable context. Explain what changed and select the questions this reply addresses.</p><button id="planner-submit" class="primary">Add context and prepare next round</button></form></section>
           <section id="usage-view" hidden><div class="section-intro"><h2>Generation usage</h2><p>Token usage for this session. Each cycle is one generation job, including any repair request.</p></div><p id="usage-summary"></p><div id="usage-totals" class="usage-totals" aria-label="Session token totals"></div><p class="usage-help">Cached input is included in input. Counts include failed and discarded work when reported. <strong>—</strong> means not reported; <strong>≥</strong> marks a partial total. Earlier cycles may lack cached-token counts.</p><div id="usage-list"></div></section>
           <section id="activity-view" hidden><div class="section-intro"><h2>Your progress</h2><p>See your choices being saved and related questions being prepared.</p><span class="pill operator-only" id="call-count"></span></div><ol id="activity-list" class="activity-list"></ol></section>
         </div>

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import zipfile
+from urllib.parse import quote
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .engine import Engine
-from .models import AcceptInput, AnswerInput, NewSession, UndoInput
+from .models import AcceptInput, AnswerInput, NewSession, UndoInput, PlannerReply, FeedbackSubmission
 from .store import Store
 
 STATIC = Path(__file__).with_name('static')
@@ -81,6 +82,7 @@ def create_app(db_path=None, providers=None):
     @app.get('/api/sessions')
     async def sessions():
         return [{'id': s['id'], 'title': s['title'], 'provider': s['provider'], 'updated_at': s['updated_at'],
+                 'phase': s.get('phase', 'ready'), 'round': s.get('round_number', 1),
                  'answered': len([a for a in s['answers'] if a['active']])}
                 for s in sorted(app.state.store.all(), key=lambda s: s['updated_at'], reverse=True)]
 
@@ -106,6 +108,24 @@ def create_app(db_path=None, providers=None):
     @app.post('/api/sessions/{sid}/accept')
     async def accept(sid: str, body: AcceptInput):
         return app.state.engine.public(app.state.engine.accept(sid, body))
+
+    @app.post('/api/sessions/{sid}/feedback')
+    async def feedback(sid: str, body: FeedbackSubmission):
+        engine = app.state.engine
+        return engine.public(engine.submit_round(app.state.store.get(sid), body))
+
+    @app.post('/api/sessions/{sid}/planner-replies')
+    async def planner_reply(sid: str, body: PlannerReply):
+        return app.state.engine.public(app.state.engine.planner_reply(sid, body))
+
+    @app.get('/api/sessions/{sid}/artifacts/{artifact_id}')
+    async def artifact(sid: str, artifact_id: str):
+        state = app.state.store.get(sid)
+        item = next((a for a in state.get('artifacts', []) if a['id'] == artifact_id), None)
+        if not item:
+            raise HTTPException(404, 'Artifact not found')
+        return Response(item['content'], media_type='application/json' if item['name'].endswith('.json') else 'text/markdown',
+                        headers={'Content-Disposition': "attachment; filename*=UTF-8''" + quote(item['name'])})
 
     @app.post('/api/sessions/{sid}/actions/{action}')
     async def action(sid: str, action: str):
@@ -152,6 +172,16 @@ def create_app(db_path=None, providers=None):
         aliases = {'design.md': 'review_design.md', 'acceptance.md': 'review_acceptance.md', 'one-pager.md': 'review_one-pager.md'}
         names = {d['name'] for d in state['drafts']}
         with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+            artifacts = state.get('artifacts', [])
+            for item in artifacts:
+                archive.writestr('artifacts/' + item['id'] + '/' + item['name'], item['content'])
+            archive.writestr('manifest.json', json.dumps({
+                'session_id': sid, 'phase': state.get('phase'), 'bundle_version': state.get('bundle_version'),
+                'artifacts': [{k:v for k,v in a.items() if k != 'content'} for a in artifacts],
+                'planner_questions': state.get('planner_questions', []), 'planner_replies': state.get('planner_replies', []),
+                'preparations': [{k:v for k,v in p.items() if k not in ('context','nodes')} for p in
+                                 state.get('preparations', []) + ([state['preparation']] if state.get('preparation') else [])]
+            }, indent=2))
             for original, draft in zip(state['documents'], state['drafts']):
                 # Keep snapshot bytes exact. Export aliases as copies to preserve original links.
                 archive.writestr(draft['name'], draft['content'])
@@ -171,7 +201,7 @@ def create_app(db_path=None, providers=None):
                 all_events.extend(batch)
                 cursor = batch[-1]['id']
             archive.writestr('activity.jsonl', '\n'.join(json.dumps(e) for e in all_events))
-            archive.writestr('EXPORT_README.txt', 'Draft artifacts unless review.json records acceptance of the current version.\nUnavailable references are listed in review.json; they were not inspected.\nMarkdown alias copies preserve the fixture’s original relative links.\n')
+            archive.writestr('EXPORT_README.txt', 'Composable refinement bundle: original sources plus versioned feedback, question packages, addenda, assessments, and planner exchanges.\nSee manifest.json for input lineage and workflow status. Preferences do not approve unseen documents or authorize execution.\nUnavailable references remain unavailable.\n')
         return Response(buffer.getvalue(), media_type='application/zip', headers={'Content-Disposition': f'attachment; filename="proposal-{sid[:8]}.zip"'})
 
     @app.get('/')

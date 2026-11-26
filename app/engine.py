@@ -14,6 +14,8 @@ from .provider import APIProvider, DemoProvider, ProviderError
 from .store import now
 from .diagnostics import Trace, current_trace
 from .usage import current_usage_reporter
+from . import rounds
+from .prefixes import root_messages, text_message, stable_json
 
 ROOT = Path(__file__).resolve().parent.parent
 QUESTION_POLICY_VERSION = 2
@@ -37,6 +39,12 @@ def values(state):
 
 def eligible(state, q):
     actual = values(state)
+    if state.get('workflow_version') == 3:
+        if q['id'] not in set((state.get('package') or {}).get('question_ids', [])):
+            return False
+        previous = [a for a in active_answers(state) if rounds.issue_key(a) == rounds.issue_key(q) and a['option_id'] not in ('not_sure', 'none_fit')]
+        if previous and not q.get('reopens_answer_ids'):
+            return False
     return not q.get('disabled') and len(q['options']) <= 3 and q['id'] not in actual and all(
         actual.get(c['question_id']) == c['option_id'] for c in q['requires'])
 
@@ -51,7 +59,12 @@ def select_card(state):
     if current:
         return current
     topic = state.get('topic')
-    available.sort(key=lambda q: (q['topic'] != topic, -q['priority']))
+    if state.get('workflow_version') == 3:
+        if not state.get('show_details'):
+            available = [q for q in available if not (q['priority'] < 4 and rounds.indifference(state, q['topic']))]
+        available.sort(key=lambda q: -rounds.score(state, q))
+    else:
+        available.sort(key=lambda q: (q['topic'] != topic, -q['priority']))
     card = available[0] if available else None
     state['current'] = card['id'] if card else None
     if card:
@@ -81,7 +94,7 @@ class Engine:
         self.semaphore = asyncio.Semaphore(2)
         self.pool_cap = int(os.getenv('QUESTION_POOL_CAP', '128'))
         self.pool_target = min(int(os.getenv('QUESTION_POOL_TARGET', '64')), self.pool_cap)
-        self.max_calls = int(os.getenv('MAX_LLM_CALLS', '40'))
+        self.max_calls = max(0, int(os.getenv('MAX_LLM_CALLS', '0')))
         self.prefetch_ahead = max(0, int(os.getenv('PREFETCH_AHEAD_CALLS', '4')))
 
     def create(self, request):
@@ -99,6 +112,7 @@ class Engine:
                  'force': False, 'review_requested': False, 'review': None, 'reviews': [],
                  'acceptances': [], 'edits': [], 'findings': [], 'ready_for_review': False,
                  'missing_links': missing_links(docs), 'requests': {}, 'last_answer_at': time.time()}
+        rounds.initialize(state)
         self.store.save(state, [('imported', f'Imported {len(docs)} documents. {len(state["missing_links"])} unavailable local references.', {'provider': request.provider})])
         return state
 
@@ -109,14 +123,20 @@ class Engine:
         running = [j for j in state['jobs'] if j['status'] == 'running']
         topics = list(dict.fromkeys(q['topic'] for q in state['questions']))
         return {k: state[k] for k in ['id', 'title', 'provider', 'created_at', 'updated_at', 'version', 'paused', 'error', 'bootstrapped', 'review_requested', 'review', 'ready_for_review', 'missing_links', 'calls', 'max_calls']} | {
-            'question': card if not state['paused'] and not state['review_requested'] and not state['review'] else None,
+            'phase': state.get('phase', 'ready'), 'round_number': state.get('round_number', 1),
+            'bundle_version': state.get('bundle_version', 1), 'package_id': (state.get('package') or {}).get('id'),
+            'coverage': rounds.coverage(state) if state.get('workflow_version') == 3 else None,
+            'artifacts': state.get('artifacts', []), 'planner_questions': state.get('planner_questions', []),
+            'assessments': state.get('assessments', []),
+            'preparation_progress': {k: state['preparation'][k] for k in ('id','roots_done','audited','target','question_ids')} if state.get('preparation') else None,
+            'question': card if not state['paused'] and not state['review_requested'] and not state['review'] and state.get('phase', 'ready') == 'ready' else None,
             'counts': {'answered': len(active), 'ready': min(8, len(available)), 'eligible': len(available),
                        'conditional': len([q for q in state['questions'] if q['id'] not in values(state) and not eligible(state, q) and not q.get('disabled')]),
                        'pool': len(state['questions']), 'pending': len([a for a in active if a['seq'] > state['watermark']])},
             'topics': [{'name': t, 'answered': sum(a['topic'] == t for a in active)} for t in topics],
             'jobs': running, 'answers': active, 'findings': state['findings'],
             'usage_history': [{k: j[k] for k in (
-                'id', 'kind', 'status', 'started_at', 'elapsed_seconds', 'model',
+                'id', 'kind', 'round', 'status', 'started_at', 'elapsed_seconds', 'model',
                 'input_tokens', 'cached_input_tokens', 'output_tokens', 'http_requests',
                 'repair_attempts', 'usage_attempts', 'usage_missing') if k in j} for j in state['jobs']],
             'documents': state['drafts'], 'originals': state['documents'], 'edits': state['edits'],
@@ -127,6 +147,8 @@ class Engine:
         state = self.store.get(sid)
         if answer.request_id in state['requests']:
             return state
+        if state.get('workflow_version') == 3 and state['phase'] != 'ready':
+            raise ValueError('This round is not accepting answers. Wait for a prepared package.')
         if state['paused'] or state['review_requested'] or state['review']:
             raise ValueError('Resume refining before answering')
         card = select_card(state)
@@ -141,6 +163,9 @@ class Engine:
                  'question_text': card['text'], 'topic': card['topic'], 'kind': card['kind'],
                  'option_id': answer.option_id, 'label': options[answer.option_id], 'active': True,
                  'method': answer.method, 'elapsed_ms': answer.elapsed_ms, 'time': now()}
+        event.update(issue=rounds.issue_key(card), level=card.get('level', 'tradeoff'),
+                     priority=card['priority'], round=state.get('round_number', 1),
+                     reopens_answer_ids=card.get('reopens_answer_ids', []))
         if answer.rejection_reason:
             event['rejection_reason'] = answer.rejection_reason
             event['response_text'] = answer.response_text
@@ -154,13 +179,27 @@ class Engine:
         if answer.rejection_reason == 'not_applicable':
             event['alignment'] = 'not_applicable'
         before = {q['id'] for q in candidates(state)}
+        # Keep the exact original responses as history. A concrete revised choice
+        # supersedes the affected answer and choices that depended on it.
+        if event['reopens_answer_ids'] and event['option_id'] not in SPECIAL:
+            affected = set(event['reopens_answer_ids'])
+            while True:
+                question_ids = {a['question_id'] for a in state['answers'] if a['id'] in affected}
+                dependents = {q['id'] for q in state['questions'] if any(c['question_id'] in question_ids for c in q['requires'])}
+                extended = affected | {a['id'] for a in active_answers(state) if a['question_id'] in dependents}
+                if extended == affected:
+                    break
+                affected = extended
+            for prior in active_answers(state):
+                if prior['id'] in affected:
+                    prior.update(active=False, superseded_by=event['id'], superseded_at=now())
         state['answers'].append(event)
         state['requests'][answer.request_id] = event['id']
         state['last_answer_at'] = time.time()
         state['current'] = None
         state['ready_for_review'] = False
         # Quarantine questions with an uncertain framing or unmodeled scope dependency.
-        if event['option_id'] == 'none_fit' or card['kind'] == 'scope':
+        if event['option_id'] == 'none_fit' or (card['kind'] == 'scope' and state.get('workflow_version') != 3):
             for q in state['questions']:
                 explicitly_depends = any(c['question_id'] == card['id'] for c in q['requires'])
                 if q['topic'] == card['topic'] and q['id'] != card['id'] and not explicitly_depends:
@@ -182,12 +221,19 @@ class Engine:
         state = self.store.get(sid)
         if request_id in state['requests']:
             return state
+        if state.get('workflow_version') == 3 and state['phase'] != 'ready':
+            raise ValueError('This feedback round has been submitted. Reopen the round before changing it.')
         active = active_answers(state)
         if not active:
             raise ValueError('There is no answer to undo')
         answer = active[-1]
         answer['active'] = False
         answer['superseded_at'] = now()
+        for prior in state['answers']:
+            if prior.get('superseded_by') == answer['id']:
+                prior['active'] = True
+                prior.pop('superseded_by', None)
+                prior.pop('superseded_at', None)
         undone = next(q for q in state['questions'] if q['id'] == answer['question_id'])
         state['requests'][request_id] = answer['id']
         state['version'] += 1
@@ -219,13 +265,22 @@ class Engine:
 
     def action(self, sid, action):
         state = self.store.get(sid)
+        if state.get('workflow_version') == 3 and action in ('review', 'submit_round'):
+            return self.submit_round(state)
+        if state.get('workflow_version') == 3 and action == 'continue':
+            return self.reopen_round(state)
+        if action == 'show_details':
+            state['show_details'] = True
+            state['current'] = None
+            self.store.save(state, [('details_enabled', 'Optional details are available.', {})])
+            return state
         if action == 'pause':
             state['paused'] = True
         elif action == 'resume':
             state['paused'] = False
         elif action == 'retry':
             state['error'] = None
-            if state['calls'] >= state['max_calls']:
+            if state['max_calls'] and state['calls'] >= state['max_calls']:
                 state['max_calls'] += 20
         elif action == 'review':
             state['paused'] = False
@@ -264,13 +319,17 @@ class Engine:
                 'answer_watermark': state['seq'], 'state_version': state['version']}
 
     def validate_result(self, state, result, kind, hypothetical):
-        sources = {d['name'] for d in state['documents']}
+        sources = {d['name'] for d in rounds.context_documents(state)}
         known = {q['id']: q for q in state['questions']}
         if len({q.id for q in result.questions}) != len(result.questions):
             raise ProviderError('Generated duplicate question IDs; retry to regenerate.')
         for q in result.questions:
-            known.setdefault(q.id, q.model_dump())
+            if state.get('workflow_version') == 3 and q.id in state['preparation']['question_ids']:
+                raise ProviderError('Generated question reused an ID in this preparation; use fresh IDs for each branch.')
+            known[q.id] = q.model_dump()
         for index, q in enumerate(result.questions):
+            if not set(q.reopens_answer_ids) <= {a['id'] for a in state['answers']}:
+                raise ProviderError('Question reopened an unknown answer.')
             if not set(q.sources) <= sources:
                 raise ProviderError('Generated question referenced a missing source document.', details={
                     'field': f'questions[{index}].sources', 'received': q.sources,
@@ -288,7 +347,7 @@ class Engine:
                 visit(c['question_id'], path | {qid})
         for q in result.questions:
             visit(q.id, set())
-        if kind == 'expand' and (result.edits or result.findings or result.invalidations):
+        if kind == 'expand' and (result.edits or result.findings or result.invalidations or result.addenda or result.planner_questions or result.assessment):
             raise ProviderError('Speculative generation attempted to change actual proposal state.')
         existing_ids = {q['id'] for q in state['questions']}
         if any(i.question_id not in existing_ids for i in result.invalidations):
@@ -301,11 +360,16 @@ class Engine:
                     'field': f'findings[{index}].sources', 'received': finding.sources,
                     'allowed': sorted(sources), 'unknown': sorted(set(finding.sources) - sources)})
         active_ids = {a['id'] for a in active_answers(state)}
+        for q in result.planner_questions:
+            if not set(q.sources) <= sources or not set(q.answer_ids) <= {a['id'] for a in state['answers']}:
+                raise ProviderError('Planner question lacked valid source or answer provenance.')
         for edit in result.edits:
             if edit.document not in sources or not set(edit.answer_ids) <= active_ids:
                 raise ProviderError('Document edit lacked valid source or real-answer provenance.')
 
     def merge(self, state, base, result, kind, hypothetical):
+        if state.get('workflow_version') == 3 and kind in ('prepare', 'expand', 'audit', 'assess'):
+            return self.merge_round(state, base, result, kind, hypothetical)
         # Follow-up wording and relevance depend on the answer snapshot too,
         # not just document edits. A newer answer can reject that whole framing.
         if kind in ('reconcile', 'synthesize') and state['version'] != base['version']:
@@ -393,13 +457,13 @@ class Engine:
         base = self.store.get(sid)
         if base['paused'] or base['error']:
             return
-        if base['calls'] >= base['max_calls']:
-            if kind != 'expand':
+        if base['max_calls'] and base['calls'] >= base['max_calls']:
+            if kind != 'expand' or base.get('workflow_version') == 3:
                 base['error'] = 'Session call budget reached. Continue with 20 more calls to process your saved answers.'
                 self.store.save(base, [('budget_reached', base['error'], {})])
             return
         job = {'id': uid(), 'kind': kind, 'status': 'running', 'started_at': now(), 'watermark': base['seq'],
-               'epoch': base['epoch'], 'hypothetical': hypothetical}
+               'epoch': base['epoch'], 'hypothetical': hypothetical, 'round': base.get('round_number', 1)}
         trace = Trace(sid, job['id'])
         debug_details = {'debug_dir': str(trace.path)} if trace.path else {}
         job.update(debug_details)
@@ -407,7 +471,7 @@ class Engine:
         base['calls'] += 1
         if kind == 'reconcile':
             base['last_refill'] = base['seq']
-        if kind == 'expand':
+        if kind == 'expand' and base.get('workflow_version') != 3:
             base['expanded'].append(digest(hypothetical))
         self.store.save(base, [('job_started', f'{kind.capitalize()} started.', {'job_id': job['id'], 'watermark': base['seq'], 'hypothetical': hypothetical, **debug_details})])
         started = time.monotonic()
@@ -422,7 +486,7 @@ class Engine:
                                      {'job_id': job['id'], **usage})])
         usage_token = current_usage_reporter.set(record_usage)
         try:
-            context = self.context(base, hypothetical, topic)
+            context = self.round_context(base, kind, hypothetical, topic) if base.get('workflow_version') == 3 and kind in ('prepare','expand','audit','assess') else self.context(base, hypothetical, topic)
             trace.write('context.json', {'session_id': sid, 'job_id': job['id'], 'kind': kind,
                                          'provider': base['provider'], 'epoch': base['epoch'], 'context': context})
             async with self.semaphore:
@@ -430,6 +494,7 @@ class Engine:
                 if current['paused'] or current['epoch'] != base['epoch'] or (kind == 'expand' and current['review_requested']):
                     raise asyncio.CancelledError()
                 output, usage = await self.providers[base['provider']].generate(kind, context)
+            conversation = usage.pop('_conversation', None)
             trace.write('generation.json', {'output': output.model_dump(), 'usage': usage})
             state = self.store.get(sid)
             target = next(j for j in state['jobs'] if j['id'] == job['id'])
@@ -439,6 +504,9 @@ class Engine:
                 events = [('job_discarded', 'An obsolete generation result was discarded.', {'job_id': job['id']})]
             else:
                 events = self.merge(state, base, output, kind, hypothetical)
+                if state.get('workflow_version') == 3 and kind in ('prepare', 'expand'):
+                    node = digest(hypothetical) if hypothetical else 'root'
+                    state['preparation']['nodes'][node] = conversation or context['_history'] + [text_message('assistant', output.model_dump_json())]
                 events.append(('job_completed', output.summary, {'job_id': job['id'], 'elapsed_seconds': target['elapsed_seconds'], **usage}))
             self.store.save(state, events)
             trace.write('result.json', {'status': target['status'], 'events': events,
@@ -457,12 +525,263 @@ class Engine:
             target['elapsed_seconds'] = round(time.monotonic() - started, 2)
             message = str(exc) if isinstance(exc, ProviderError) else f'Generation failed ({type(exc).__name__}). Saved answers are intact.'
             target['error'] = message
-            if kind != 'expand' and state['epoch'] == base['epoch']:
+            if (kind != 'expand' or state.get('workflow_version') == 3) and state['epoch'] == base['epoch']:
                 state['error'] = message
             self.store.save(state, [('job_failed', message, {'job_id': job['id'], 'kind': kind, **debug_details})])
         finally:
             current_usage_reporter.reset(usage_token)
             current_trace.reset(trace_token)
+
+    def round_context(self, state, kind, hypothetical, topic):
+        prep = state['preparation']
+        context = copy.deepcopy(prep['context'])
+        if kind == 'assess':
+            context['documents'] = copy.deepcopy(rounds.context_documents(state))
+            context['answers'] = copy.deepcopy(state['answers'])
+        context.update(hypothetical=hypothetical, topic=topic, questions=state['questions'],
+                       answers=active_answers(state), coverage=rounds.coverage(state),
+                       planner_questions=state['planner_questions'], phase=state['phase'])
+        if kind == 'expand':
+            # The generating node of the selected question is its exact parent
+            # transcript; do not splice in siblings or reserialize older turns.
+            parent = next(q for q in state['questions'] if q['id'] == hypothetical[-1]['question_id'])
+            history = prep['nodes'].get(parent.get('prefix_node', 'root'))
+            if history is None:
+                raise ProviderError('Missing persisted parent prefix; prepare this branch again.')
+            context['_history'] = history + [text_message('user', 'EXPAND this hypothetical path; never treat it as actual feedback:\n' + stable_json(hypothetical))]
+        else:
+            shared = prep['context'] if kind != 'assess' else prep['context'] | {'documents': rounds.context_documents(state), 'answers': state['answers']}
+            history = root_messages(shared)
+            task = {'kind': kind, 'questions': state['questions'], 'answers': active_answers(state),
+                    'coverage': context['coverage'], 'planner_questions': state['planner_questions'],
+                    'round': state['round_number']}
+            context['_history'] = history + [text_message('user', kind.upper() + '\n' + stable_json(task))]
+        return context
+
+    def publish_package(self, state):
+        prep = state['preparation']
+        ids = prep['question_ids']
+        package = dict(id=uid(), round=state['round_number'], bundle_version=state['bundle_version'],
+                       created_at=now(), question_ids=list(ids), source_hashes={d['name']: digest(d['content']) for d in rounds.context_documents(state)})
+        state['package'] = package
+        state['phase'] = 'ready'
+        state['bootstrapped'] = True
+        state['current'] = None
+        payload = package | {'questions': [q for q in state['questions'] if q['id'] in ids]}
+        rounds.artifact(state, 'question_package', f'round-{state["round_number"]}-questions.json', json.dumps(payload, indent=2))
+        select_card(state)
+        return [('package_ready', f'Round {state["round_number"]} is ready with {len(ids)} prepared questions.', {'package_id': package['id'], 'round': state['round_number']})]
+
+    def merge_round(self, state, base, result, kind, hypothetical):
+        if state['version'] != base['version'] or state['bundle_version'] != base['bundle_version']:
+            raise ProviderError('The input bundle changed during generation. Retry against the saved context.')
+        self.validate_result(state, result, kind, hypothetical)
+        if result.edits:
+            raise ProviderError('Prepared rounds produce addenda; original documents must not be rewritten.')
+        if kind == 'assess' and result.questions:
+            raise ProviderError('Assessment must hand off to preparation instead of publishing questions directly.')
+        if kind == 'assess' and result.assessment is None:
+            raise ProviderError('Assessment output must say whether clarity is sufficient, more questions are needed, or planners must reply.')
+        if kind != 'assess' and (result.addenda or result.assessment):
+            raise ProviderError('Only feedback assessment may publish refinement addenda.')
+        prep = state['preparation']
+        for finding in result.findings:
+            item = finding.model_dump()
+            if item not in state['findings']:
+                state['findings'].append(item)
+        for p in result.planner_questions:
+            key = f'r{state["round_number"]}-{p.id}'
+            if not any(q['id'] == key for q in state['planner_questions']):
+                state['planner_questions'].append(p.model_dump() | {'id': key, 'status': 'open', 'round': state['round_number']})
+        if kind == 'assess':
+            if not result.addenda:
+                raise ProviderError('Assessment must produce a refinement addendum describing feedback and outstanding questions.')
+            for index, doc in enumerate(result.addenda):
+                name = f'round-{state["round_number"]}-{index + 1}-{doc.name}'
+                rounds.artifact(state, 'addendum', name, doc.content,
+                                feedback_id=state['feedback_files'][-1]['id'])
+            assessment = result.assessment.model_dump() | {'id': uid(), 'round': state['round_number'],
+                          'created_at': now(), 'feedback_id': state['feedback_files'][-1]['id']}
+            blocking = [q for q in state['planner_questions'] if q['status'] == 'open' and q['blocking']]
+            if assessment['outcome'] == 'planner_input' and not blocking:
+                raise ProviderError('Planner-input outcome must include an open blocking planner question.')
+            # A local model cannot silently close an unanswered planner dependency.
+            if blocking:
+                assessment['outcome'] = 'planner_input'
+            state['assessments'].append(assessment)
+            rounds.artifact(state, 'assessment', f'round-{state["round_number"]}-assessment.json', json.dumps(assessment, indent=2))
+            state['watermark'] = state['seq']
+            state['review_requested'] = False
+            state['force'] = False
+            state['review'] = None
+            outstanding = [q for q in state['planner_questions'] if q['status'] == 'open']
+            rounds.artifact(state, 'open_questions', f'round-{state["round_number"]}-open-questions.json',
+                            json.dumps({'questions': outstanding, 'feedback_id': assessment['feedback_id']}, indent=2))
+            if assessment['outcome'] == 'more_questions':
+                state['round_number'] += 1
+                state['round_start_seq'] = state['seq']
+                rounds.start_preparation(state)
+            elif assessment['outcome'] == 'planner_input':
+                state['phase'] = 'waiting_planners'
+                request = {'session_id': state['id'], 'bundle_version': state['bundle_version'],
+                           'questions': blocking, 'feedback_id': assessment['feedback_id'],
+                           'context': rounds.context_documents(state), 'answers': state['answers']}
+                rounds.artifact(state, 'planner_request', f'round-{state["round_number"]}-planner-questions.json', json.dumps(request, indent=2))
+            else:
+                state['phase'] = 'complete'
+            return [('assessment_ready', assessment['participant_summary'], {'outcome': assessment['outcome'], 'round': assessment['round']})]
+        known = {q['id']: q for q in state['questions']}
+        actual = values(state)
+        answered_issues = {rounds.issue_key(a) for a in active_answers(state) if a['option_id'] not in ('not_sure', 'none_fit')}
+        normalized_answers = {re.sub(r'\W+', '', a['question_text']).lower() for a in active_answers(state)}
+        added = 0
+        for invalidation in result.invalidations:
+            q = known[invalidation.question_id]
+            if q['id'] not in actual:
+                q.update(disabled=True, disabled_reason=invalidation.reason)
+        pending = list(result.questions)
+        usable = set(actual) | set(prep['question_ids'])
+        while pending:
+            model = next((m for m in pending if all(c.question_id in usable for c in m.requires)), None)
+            if model is None:
+                break  # Suppressed or capped parent: never publish an orphan.
+            pending.remove(model)
+            q = model.model_dump()
+            if q['id'] in actual:
+                continue
+            if not q['reopens_answer_ids'] and (rounds.issue_key(q) in answered_issues or re.sub(r'\W+', '', q['text']).lower() in normalized_answers):
+                continue
+            if len(prep['question_ids']) >= prep['cap']:
+                break
+            # Refuse orphaned children if a parent was omitted as already settled.
+            if any(c['question_id'] not in known and c['question_id'] not in {m.id for m in result.questions} for c in q['requires']):
+                continue
+            q.update(version=digest([q, prep['id']])[:20], origin=kind, generated_at=state['seq'],
+                     disabled=False, prefix_node=digest(hypothetical) if hypothetical else 'root',
+                     package_round=state['round_number'])
+            if q['id'] in known:
+                # Reusing an unanswered ID updates the current bank; published
+                # packages remain immutable artifacts with their original wording.
+                state['questions'][state['questions'].index(known[q['id']])] = q
+            else:
+                state['questions'].append(q)
+            known[q['id']] = q
+            usable.add(q['id'])
+            if q['id'] not in prep['question_ids']:
+                prep['question_ids'].append(q['id'])
+                added += 1
+        if kind == 'prepare':
+            prep['roots_done'] = True
+        if kind == 'expand':
+            prep['expanded'].append(digest(hypothetical))
+        events = [('questions_prepared', f'{added} questions prepared ({kind}).', {'added': added, 'pool':len(prep['question_ids'])})]
+        if kind == 'audit':
+            prep['audited'] = True
+            events += self.publish_package(state)
+        return events
+
+    def preparation_branch(self, state):
+        prep = state['preparation']
+        if len(prep['question_ids']) >= min(prep['target'], prep['cap']):
+            return None
+        questions = [q for q in state['questions'] if q['id'] in prep['question_ids'] and not q.get('disabled')]
+        # Explore breadth and importance first, while allowing recursive depth.
+        questions.sort(key=lambda q: (len(q['requires']), -q['priority'], q['topic']))
+        actual = values(state)
+        for q in questions:
+            if len(q['requires']) >= prep['depth'] or q['id'] in actual:
+                continue
+            if any(c['question_id'] in actual and actual[c['question_id']] != c['option_id'] for c in q['requires']):
+                continue
+            for option in q['options']:
+                path = q['requires'] + [{'question_id':q['id'], 'option_id':option['id']}]
+                if digest(path) not in prep['expanded']:
+                    return path, q['topic']
+        return None
+
+    def schedule_round(self, state):
+        if self.stopping or state['paused'] or state['error']:
+            return
+        key = (state['id'], 'main')
+        if key in self.tasks and not self.tasks[key].done():
+            return
+        kind, path, topic = None, [], None
+        if state['phase'] == 'assessing':
+            kind = 'assess'
+        elif state['phase'] == 'preparing':
+            prep = state['preparation']
+            if not prep['roots_done']:
+                kind = 'prepare'
+            elif not prep['audited']:
+                branch = self.preparation_branch(state)
+                if branch:
+                    path, topic = branch
+                    kind = 'expand'
+                else:
+                    kind = 'audit'
+        # No model requests in ready, waiting_planners, or complete phases.
+        if kind:
+            self.tasks[key] = asyncio.create_task(self.run_job(state['id'], kind, path, topic))
+
+    def submit_round(self, state, submission=None):
+        if submission:
+            if submission.request_id in state['requests']:
+                return state
+            if submission.package_id != (state.get('package') or {}).get('id'):
+                raise ValueError('This question package has changed. Refresh before submitting feedback.')
+        if state['phase'] in ('assessing', 'waiting_planners', 'complete'):
+            return state
+        if state['phase'] != 'ready':
+            raise ValueError('Wait for preparation to finish before submitting this round.')
+        snapshot = rounds.feedback_snapshot(state)
+        entry = rounds.artifact(state, 'feedback', f'round-{state["round_number"]}-feedback.json', json.dumps(snapshot, indent=2))
+        if submission:
+            state['requests'][submission.request_id] = entry['id']
+        state['feedback_files'].append({'id':entry['id'], 'round':state['round_number'], 'sequence':state['seq']})
+        state.update(phase='assessing', paused=False, review_requested=True, current=None)
+        self.store.save(state, [('feedback_submitted', 'Your feedback is saved. You can leave while we assess it.', {'round':state['round_number'], 'feedback_id':entry['id']})])
+        return state
+
+    def reopen_round(self, state):
+        if state['phase'] not in ('complete', 'waiting_planners', 'ready'):
+            raise ValueError('Wait for the current preparation or assessment to finish.')
+        state.update(phase='ready', paused=False, review=None, review_requested=False, show_details=True)
+        state['epoch'] += 1
+        state['round_number'] += 1
+        state['round_start_seq'] = state['seq']
+        self.store.save(state, [('round_reopened', 'You can continue choosing or undo your last answer.', {})])
+        return state
+
+    def planner_reply(self, sid, reply):
+        state = self.store.get(sid)
+        if reply.request_id in state['requests']:
+            return state
+        if state['phase'] not in ('waiting_planners', 'complete', 'ready') or reply.bundle_version != state['bundle_version']:
+            raise ValueError('The context changed or generation is running. Refresh before supplying the reply.')
+        pending = {q['id'] for q in state['planner_questions'] if q['status'] == 'open'}
+        if not set(reply.resolves) <= pending:
+            raise ValueError('Reply references a planner question that is not open.')
+        state['bundle_version'] += 1
+        reply_id = uid()
+        if reply.message.strip():
+            rounds.artifact(state, 'planner_reply', f'planner-{reply_id[:8]}-reply.md', reply.message.strip(), reply_id=reply_id)
+        for i, doc in enumerate(reply.documents):
+            rounds.artifact(state, 'planner_document', f'planner-{reply_id[:8]}-{i+1}-{doc.name}', doc.content, reply_id=reply_id)
+        for q in state['planner_questions']:
+            if q['id'] in reply.resolves:
+                q.update(status='answered', reply_id=reply_id)
+        state['planner_replies'].append(dict(id=reply_id, request_id=reply.request_id, resolves=reply.resolves,
+                                             bundle_version=state['bundle_version'], message=reply.message, created_at=now()))
+        state['requests'][reply.request_id] = reply_id
+        state['round_number'] += 1
+        state['version'] += 1
+        state['epoch'] += 1
+        state['round_start_seq'] = state['seq']
+        state['error'] = None
+        state['paused'] = False
+        rounds.start_preparation(state)
+        self.store.save(state, [('planner_reply_received', 'Follow-on context received. Preparing questions only where clarification is needed.', {'reply_id': reply_id, 'bundle_version':state['bundle_version']})])
+        return state
 
     def next_branch(self, state):
         if len(state['questions']) >= self.pool_target or state['calls'] >= state['max_calls'] - 2:
@@ -490,6 +809,8 @@ class Engine:
         return None
 
     def schedule(self, state):
+        if state.get('workflow_version') == 3:
+            return self.schedule_round(state)
         sid = state['id']
         if state['paused'] or state['error'] or state['review']:
             return
@@ -561,6 +882,15 @@ class Engine:
                     state['version'] += 1
                     state['expanded'] = []
                 self.store.save(state, [('answer_layout_updated', 'Down now opens a rejection follow-up. Existing answers are preserved.', {'retired_questions': sorted(retired)})])
+            if state.get('workflow_version') != 3:
+                rounds.initialize(state)
+                state['epoch'] += 1
+                state['review'] = None
+                state['review_requested'] = False
+                state['max_calls'] = self.max_calls
+                if state.get('error', '') and 'budget reached' in state['error']:
+                    state['error'] = None
+                self.store.save(state, [('prepared_rounds_enabled', 'Preparing an interview package from saved documents and prior answers.', {})])
             interrupted = [j for j in state['jobs'] if j['status'] == 'running']
             for job in interrupted:
                 job['status'] = 'interrupted'

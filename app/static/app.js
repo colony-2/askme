@@ -79,7 +79,7 @@ async function home() {
   $('home').hidden = false; $('workspace').hidden = true; $('new-button').hidden = true;
   const sessions = await api('/sessions');
   $('recent').hidden = sessions.length === 0;
-  $('recent-list').innerHTML = sessions.map(s => `<button class="recent-item" data-session="${s.id}"><strong>${escapeHTML(s.title)}</strong><small>${s.answered} answers · ${s.provider === 'demo' ? 'Demo' : 'LLM'} · ${new Date(s.updated_at).toLocaleDateString()}</small></button>`).join('');
+  $('recent-list').innerHTML = sessions.map(s => `<button class="recent-item" data-session="${s.id}"><strong>${escapeHTML(s.title)}</strong><small>${s.answered} answers · ${escapeHTML(phaseLabel(s.phase))} · ${new Date(s.updated_at).toLocaleDateString()}</small></button>`).join('');
   $('recent-list').querySelectorAll('button').forEach(b => b.onclick = () => loadSession(b.dataset.session).catch(e => toast(e.message)));
 }
 function render() {
@@ -88,16 +88,17 @@ function render() {
   $('mode-label').textContent = state.provider === 'demo' ? 'PRACTICE SESSION' : 'YOUR PREFERENCES';
   $('answered-count').textContent = state.counts.answered;
   $('pause-button').textContent = state.paused ? 'Resume' : 'Pause';
-  $('undo-button').disabled = (!state.counts.answered && !rejection) || saving;
+  $('undo-button').disabled = (!state.counts.answered && !rejection) || saving || state.phase !== 'ready';
   $('undo-button').textContent = rejection ? 'Back to choices' : 'Undo last answer';
   $('error-panel').hidden = !state.error;
-  $('error-text').textContent = state.error ? (operatorMode ? state.error : state.calls >= state.max_calls ? 'Question preparation reached its call limit. Your answers are saved. Continue below to allow 20 more calls.' : 'We couldn’t prepare the next choices. Your answers are saved; please retry.') : '';
-  $('retry-button').textContent = state.calls >= state.max_calls ? 'Continue with 20 more calls' : 'Retry generation';
+  $('error-text').textContent = state.error ? (operatorMode ? state.error : (state.max_calls > 0 && state.calls >= state.max_calls) ? 'Question preparation reached its call limit. Your answers are saved. Continue below to allow 20 more calls.' : 'We couldn’t prepare the next choices. Your answers are saved; please retry.') : '';
+  $('retry-button').textContent = (state.max_calls > 0 && state.calls >= state.max_calls) ? 'Continue with 20 more calls' : 'Retry generation';
   $('export-side').href = '/api' + sessionPath('/export');
   $('edit-count').textContent = state.edits.length || '';
-  $('call-count').textContent = `${state.calls} / ${state.max_calls} model calls`;
+  $('call-count').textContent = `${state.calls} generation calls${state.max_calls ? ' / ' + state.max_calls : ' · no call limit'}`;
   $('topic-list').innerHTML = state.topics.map(t => `<div class="topic ${state.question?.topic === t.name ? 'active' : ''}">${escapeHTML(t.name)}<span>${t.answered || '—'}</span></div>`).join('');
-  renderQuestion(); renderStatus();
+  renderQuestion(); renderStatus(); renderCoverage();
+  $('review-button').disabled = $('review-mobile').disabled = state.phase !== 'ready' || saving;
   if (tab === 'documents') renderDocuments();
   if (tab === 'usage') renderUsage();
   if (state.review) {
@@ -120,9 +121,9 @@ function renderStatus() {
   else if (jobs.length) {
     const job = jobs.find(j => j.kind !== 'expand') || jobs[0];
     const elapsed = Math.max(0, Math.floor((Date.now() - new Date(job.started_at)) / 1000));
-    const label = {bootstrap:'Preparing your first choices', expand:'Preparing related situations', reconcile:'Considering your preferences', synthesize:'Bringing your choices together'}[job.kind];
+    const label = {bootstrap:'Preparing your first choices', expand:'Preparing related situations', reconcile:'Considering your preferences', synthesize:'Bringing your choices together', prepare:'Preparing a complete interview', audit:'Checking coverage and relevance', assess:'Assessing your feedback'}[job.kind];
     status = `${label} · ${elapsed}s`;
-  } else status = state.review ? 'Your preferences are ready to check' : state.question ? 'Saved · ready for your next choice' : 'Saved · ready to check your preferences';
+  } else status = state.question ? 'Saved · ready for your next choice' : phaseLabel(state.phase);
   $('status-text').textContent = status;
   $('status-indicator').classList.toggle('busy', !serverStopped && (!!jobs.length || saving));
   $('queue-note').textContent = `${state.counts.answered} choices recorded · ${state.counts.ready} questions ready` + (operatorMode ? ` · ${state.counts.conditional} conditional · ${state.counts.pending} awaiting synthesis` : '');
@@ -131,28 +132,31 @@ function renderQuestion() {
   if (dragging) return;
   const q = state.question;
   if (q && rejection && (rejection.question !== q.id || rejection.version !== q.version)) setRejection(null);
-  const key = q ? q.id + ':' + q.version + ':' + (rejection?.stage || '') : `${state.paused}:${state.review_requested}:${state.review?.id}:${state.bootstrapped}:${state.ready_for_review}:${state.jobs.length}:${state.error}`;
+  const key = q ? q.id + ':' + q.version + ':' + (rejection?.stage || '') : `${state.phase}:${state.round_number}:${state.paused}:${state.review_requested}:${state.review?.id}:${state.bootstrapped}:${state.ready_for_review}:${state.jobs.length}:${state.error}`;
   if (shownCard === key) return;
   shownCard = key; cardStarted = performance.now();
   const host = $('question-host');
   if (!q) {
-    let title = 'Finding the useful questions', text = 'Preparing a few situations to understand what would work for you.', action = '';
-    if (state.paused) { title = 'Take your time.'; text = 'Your choices are saved.'; action = '<button class="primary" data-wait-action="resume">Keep choosing</button>'; }
-    else if (state.review) { title = 'Does this sound right?'; text = 'Check that the choices you made reflect what you want.'; action = '<button class="primary" data-wait-action="open">Check my preferences</button>'; }
-    else if (state.review_requested) { title = 'Bringing it all together'; text = 'Including your latest answers and preparing a version you can review.'; }
-    else if (state.bootstrapped) { title = state.ready_for_review ? 'A good place to check in.' : 'Preparing the next useful question'; text = state.ready_for_review ? 'Check what we have learned about your preferences, including anything still open.' : 'Your answers are saved. We are checking which follow-ups still make sense.'; action = '<button class="primary" data-wait-action="review">Check my preferences</button>'; }
-    if (state.bootstrapped && !state.question && !state.jobs.length && !state.paused && !state.review && !state.review_requested) { title = 'A good place to check in.'; text = 'There are no more questions ready. Check your choices and anything still open.'; }
-    if (state.error && !state.bootstrapped) { title = 'Your session is saved.'; text = 'Please retry preparing your first choices.'; }
-    host.innerHTML = `<div class="waiting"><span class="waiting-symbol" aria-hidden="true">✳</span><h2>${title}</h2><p>${text}</p>${action}</div>`;
-    host.querySelector('[data-wait-action]')?.addEventListener('click', event => {
-      const action = event.currentTarget.dataset.waitAction;
-      if (action === 'open') $('review-dialog').showModal(); else doAction(action);
-    });
+    const copy = {
+      preparing:['Preparing your next round', 'You can leave this page. We’ll prepare the important questions before you start.'],
+      assessing:['Feedback saved', 'You can move on. We’re assessing your feedback and will prepare another round only if important questions remain.'],
+      waiting_planners:['Your part is done for now', 'Some questions need input from the planners. Your choices are saved; you can return when there is something important to clarify.'],
+      complete:['Enough clarity for this round', state.assessments?.at(-1)?.participant_summary || 'Your preferences have been incorporated. No further important questions are needed now.'],
+      ready:['A good place to stop', 'The useful prepared questions are covered or set aside. Send your feedback for assessment whenever you’re ready.'],
+    };
+    let [title, text] = copy[state.phase] || copy.preparing;
+    let action = state.phase === 'ready' ? '<button class="primary" data-wait-action="submit_round">Use my feedback</button><button class="quiet" data-wait-action="show_details">Explore optional details</button>' : '';
+    if (['complete','waiting_planners'].includes(state.phase)) action = '<button class="secondary" data-wait-action="continue">Revisit my choices</button>';
+    if (state.paused) { title = 'Take your time'; text = 'Your progress is saved.'; action = '<button class="primary" data-wait-action="resume">Resume</button>'; }
+    if (state.error) { title = 'Your progress is saved'; text = operatorMode ? state.error : 'Preparation needs attention. Please retry when ready.'; }
+    host.innerHTML = `<div class="waiting"><span class="waiting-symbol" aria-hidden="true">✳</span><h2>${escapeHTML(title)}</h2><p>${escapeHTML(text)}</p>${action}</div>`;
+    host.querySelectorAll('[data-wait-action]').forEach(button => button.onclick = () => doAction(button.dataset.waitAction));
     return;
   }
   const choices = cardChoices();
   host.innerHTML = `<article class="question-card" aria-labelledby="question-title">
     <div class="card-top"><span class="topic-pill">${escapeHTML(q.topic)}</span><button class="quiet" id="context-button">Why this question?</button></div>
+    ${q.change_reason && !rejection ? `<p class="change-context">What changed: ${escapeHTML(q.change_reason)}</p>` : ''}
     ${rejection ? `<p class="rejection-context">${escapeHTML(q.text)}</p>` : ''}
     <h2 id="question-title">${rejection ? (rejection.stage === 'text' ? 'Tell us what would fit' : 'What doesn’t fit?') : escapeHTML(q.text)}</h2>
     ${rejection?.stage === 'text' ? `<form id="response-form"><label for="response-reason">What best describes your response?</label><select id="response-reason"><option value="other">Something else</option><option value="missing_option">An option is missing</option><option value="wrong_framing">The question is framed wrong</option><option value="not_applicable">This doesn’t apply to me</option><option value="not_sure">I’m not sure</option><option value="dont_care">I don’t care</option></select><label for="response-text">Your response</label><textarea id="response-text" rows="4" maxlength="2000" placeholder="What are we missing?">${escapeHTML(rejection.text || '')}</textarea><p class="field-hint">Up to 2,000 characters. Optional when you select a reason.</p><button class="primary" type="submit">Save response</button></form>` : `
@@ -189,8 +193,8 @@ function setRejection(value) {
 function cardChoices() {
   if (rejection?.stage === 'text') return [];
   if (rejection) return [
-    {id:'type_response', label:'Let me type / another reason'},
     {id:'wrong_framing', label:'The question is framed wrong'},
+    {id:'type_response', label:'Let me type / another reason'},
     {id:'missing_option', label:'An option is missing'},
     {id:'dont_care', label:"I don’t care"},
   ];
@@ -276,6 +280,7 @@ function showContext() {
 function renderDocuments() {
   if (!state) return;
   const host = $('document-list');
+  renderArtifacts();
   const key = state.id + ':' + state.version + ':' + state.edits.length;
   if (host.dataset.key === key) return;
   host.dataset.key = key;
@@ -296,7 +301,7 @@ function renderActivity() {
     questions_invalidated:'Questions that no longer fit were set aside.', draft_updated:'Your preferences have been incorporated.',
     job_started:'Preparing questions around your choices.', job_completed:'Ready for the next step.',
     job_failed:'Question preparation needs attention. Your choices are saved.', job_interrupted:'Preparation stopped. Your choices are saved.',
-    job_discarded:'An outdated result was set aside.', generation_usage:'Generation usage updated.', stale_edits_skipped:'Including your more recent choices.', stale_generation_skipped:'Including your more recent choices.', answer_layout_updated:'Down opens a follow-up when none of the choices fit.',
+    job_discarded:'An outdated result was set aside.', generation_usage:'Generation usage updated.', package_ready:'Your next round is ready.', feedback_submitted:'Your feedback is saved; you can move on.', assessment_ready:'Your feedback has been assessed.', planner_reply_received:'New context received; we’re checking what needs clarification.', prepared_rounds_enabled:'Preparing a complete round from your saved progress.', round_reopened:'You can revisit your choices.', details_enabled:'Optional details are available.', stale_edits_skipped:'Including your more recent choices.', stale_generation_skipped:'Including your more recent choices.', answer_layout_updated:'Down opens a follow-up when none of the choices fit.',
     review_ready:'Your preferences are ready to check.', review:'Bringing your choices together.',
     accepted:'You confirmed your preferences.', continue:'Continuing with your choices.', pause:'Session paused.',
     resume:'Session resumed.', retry:'Trying again.', recovered:'Your saved session was recovered.',
@@ -324,20 +329,56 @@ function renderUsage() {
   $('usage-totals').innerHTML = tokenMetrics(totals);
   const running = jobs.filter(j => j.status === 'running').length;
   $('usage-summary').textContent = `${jobs.length} generation cycles · ${running} running` + (state.provider === 'demo' ? ' · Practice mode uses no API tokens' : '');
-  const names = {bootstrap:'Initial questions', expand:'Branch exploration', reconcile:'Process answers', synthesize:'Final synthesis'};
+  const names = {prepare:'Prepare interview', audit:'Check package coverage', assess:'Assess feedback', bootstrap:'Initial questions', expand:'Branch exploration', reconcile:'Process answers', synthesize:'Final synthesis'};
   const statuses = {running:'Running', complete:'Complete', discarded:'Discarded', interrupted:'Interrupted', failed:'Failed'};
   // Preserve expanded request details when live usage updates arrive.
   const open = new Set([...$('usage-list').querySelectorAll('details[open]')].map(el => el.dataset.job));
   $('usage-list').innerHTML = jobs.map((job,i) => ({job,i})).reverse().map(({job,i}) => {
     const duration = Number.isFinite(job.elapsed_seconds) ? `${job.elapsed_seconds}s` : job.status === 'running' ? 'In progress' : 'Duration unavailable';
     const requests = Number.isFinite(job.http_requests) ? `${job.http_requests} API request${job.http_requests === 1 ? '' : 's'}` : 'Request count unavailable';
-    return `<article class="usage-cycle" data-cycle="${escapeHTML(job.id)}"><div class="usage-heading"><h3>Cycle ${i+1} · ${escapeHTML(names[job.kind] || job.kind)}</h3><span class="pill usage-status-${escapeHTML(job.status)}">${escapeHTML(statuses[job.status] || job.status)}</span></div>
+    return `<article class="usage-cycle" data-cycle="${escapeHTML(job.id)}"><div class="usage-heading"><h3>${job.round ? 'Round ' + job.round + ' · ' : ''}Cycle ${i+1} · ${escapeHTML(names[job.kind] || job.kind)}</h3><span class="pill usage-status-${escapeHTML(job.status)}">${escapeHTML(statuses[job.status] || job.status)}</span></div>
       <p class="usage-meta">${escapeHTML(new Date(job.started_at).toLocaleString())} · ${escapeHTML(duration)}<br>${escapeHTML(job.model || 'Model not recorded yet')} · ${requests}</p>
       ${tokenMetrics(job)}
       ${job.usage_attempts?.length ? `<details data-job="${escapeHTML(job.id)}" ${open.has(job.id) ? 'open' : ''}><summary>API requests${job.repair_attempts ? ` · ${job.repair_attempts} repair` : ''}</summary>${job.usage_attempts.map(a => `<div class="usage-attempt"><p>Request ${a.attempt}${a.attempt > 1 ? ' · repair' : ''} · ${escapeHTML(a.status.replaceAll('_',' '))}</p>${tokenMetrics(a)}</div>`).join('')}</details>` : ''}
     </article>`;
   }).join('') || '<p class="empty">Generation cycles will appear here as they start.</p>';
 }
+function phaseLabel(phase) {
+  return {preparing:'Preparing questions', ready:'Ready to answer', assessing:'Assessing feedback', waiting_planners:'Waiting for planner input', complete:'Refinement complete'}[phase] || 'Saved';
+}
+function renderCoverage() {
+  const c = state.coverage;
+  $('coverage-panel').hidden = !c || state.phase !== 'ready';
+  if (!c) return;
+  $('coverage-message').textContent = c.message;
+  $('coverage-detail').innerHTML = `<p class="field-hint">Provisional: based on the important choices covered so far. Assessment may discover a new gap.</p>${c.issues.map(i => `<p class="coverage-issue"><strong>${escapeHTML(i.topic)}</strong> · ${escapeHTML(i.status.replaceAll('_',' '))}<br>${escapeHTML(i.text)}</p>`).join('')}${c.deprioritized_topics.length ? `<p>Fewer details are being offered for ${escapeHTML(c.deprioritized_topics.join(', '))} after repeated “I don’t care” responses.</p><button class="secondary" id="explore-details">Explore those details</button>` : ''}`;
+  $('explore-details')?.addEventListener('click', () => doAction('show_details'));
+  $('saved-answers').innerHTML = state.answers.map(a => `<div class="review-finding">${escapeHTML(a.question_text)}<strong>${escapeHTML(a.label)}</strong>${a.response_text ? `<p class="participant-response">${escapeHTML(a.response_text)}</p>` : ''}</div>`).join('') || '<p>No answers yet.</p>';
+}
+function renderArtifacts() {
+  if (!operatorMode) return;
+  const items = state.artifacts || [];
+  const openArtifacts = new Set([...document.querySelectorAll('#artifact-list details[open]')].map(el => el.dataset.artifact));
+  $('export-artifacts').href = '/api' + sessionPath('/export');
+  $('artifact-list').innerHTML = items.slice().reverse().map(a => `<details class="document" data-artifact="${escapeHTML(a.id)}" ${openArtifacts.has(a.id) ? 'open' : ''}><summary>${escapeHTML(a.kind.replaceAll('_',' '))} · ${escapeHTML(a.name)}</summary><div class="document-body"><a href="/api${sessionPath('/artifacts/' + a.id)}">Download artifact</a><p class="field-hint">Round ${a.round} · context version ${a.bundle_version}</p><pre>${escapeHTML(a.content)}</pre></div></details>`).join('') || '<p class="field-hint">Published packages, feedback, and addenda will appear here.</p>';
+  const selectedReplies = new Set([...document.querySelectorAll('input[name="resolves"]:checked')].map(el => el.value));
+  const pending = (state.planner_questions || []).filter(q => q.status === 'open');
+  $('planner-list').innerHTML = pending.map(q => `<div class="review-finding"><strong>${escapeHTML(q.text)}</strong><p>${escapeHTML(q.why)}</p><small>${escapeHTML(q.owner)} · ${q.blocking ? 'Needs planner input' : 'Follow-on question'}</small><label><input type="checkbox" name="resolves" value="${escapeHTML(q.id)}"> This reply addresses this question</label></div>`).join('') || '<p>No outstanding planner questions. You can still supply follow-on context.</p>';
+  document.querySelectorAll('input[name="resolves"]').forEach(el => {el.checked = selectedReplies.has(el.value);});
+  $('planner-submit').disabled = !['ready','waiting_planners','complete'].includes(state.phase);
+}
+$('planner-form').onsubmit = async event => {
+  event.preventDefault();
+  const documents = await Promise.all([...$('planner-files').files].map(async f => ({name:f.name,content:await f.text()})));
+  const resolves = [...document.querySelectorAll('input[name="resolves"]:checked')].map(x => x.value);
+  $('planner-submit').disabled = true;
+  try {
+    state = await api(sessionPath('/planner-replies'), {request_id:requestId(),bundle_version:state.bundle_version,
+        message:$('planner-message').value, documents, resolves});
+    fetchSequence++; $('planner-form').reset(); shownCard=''; render();
+    toast('Planner input saved. Preparing the next round with earlier answers preserved.');
+  } catch (error) { toast(error.message); $('planner-submit').disabled = false; }
+};
 function renderReview() {
   const r = state.review;
   const accepted = state.acceptances.find(a => a.snapshot_id === r.id);
@@ -353,8 +394,9 @@ function renderReview() {
 }
 async function doAction(action) {
   if (!state) return;
+  if (rejection && ['submit_round','review'].includes(action)) { toast('Save or cancel the current response before submitting this round.'); return; }
   try {
-    state = await api(sessionPath('/actions/' + action), {}); fetchSequence++;
+    state = action === 'submit_round' ? await api(sessionPath('/feedback'), {package_id:state.package_id,request_id:requestId()}) : await api(sessionPath('/actions/' + action), {}); fetchSequence++;
     if (action === 'continue') { $('review-dialog').close(); openedReview=null; }
     shownCard = ''; render();
   } catch (error) { toast(error.message); }
@@ -382,7 +424,7 @@ $('provider').onchange = () => {
 $('home-button').onclick = $('new-button').onclick = () => home().catch(e=>toast(e.message));
 $('pause-button').onclick = () => doAction(state.paused ? 'resume':'pause');
 $('retry-button').onclick = () => doAction('retry');
-$('review-button').onclick = $('review-mobile').onclick = () => { if(state.review) $('review-dialog').showModal(); else doAction('review'); };
+$('review-button').onclick = $('review-mobile').onclick = () => doAction('submit_round');
 $('continue-button').onclick = () => doAction('continue');
 $('close-review').onclick = () => $('review-dialog').close();
 $('close-source').onclick = () => $('source-dialog').close();
