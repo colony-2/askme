@@ -6,3 +6,6 @@ data/
 .DS_Store
 test-results/
 *.egg-info/
+node_modules/
+/packages/interview-card/dist/
+/packages/interview-card/*.tgz

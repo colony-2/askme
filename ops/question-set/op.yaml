@@ -1,0 +1,167 @@
+name: question-set
+version: 1.0.0
+command: [python3, -B, main.py]
+timeout: 23m
+input_schema:
+  type: object
+  additionalProperties: false
+  oneOf:
+    - required: [documents]
+    - required: [documents_file]
+  properties:
+    documents:
+      type: array
+      minItems: 1
+      maxItems: 12
+      items:
+        type: object
+        additionalProperties: false
+        required: [name, content]
+        properties:
+          name: {type: string, minLength: 1, maxLength: 100}
+          content: {type: string, minLength: 1, maxLength: 120000}
+    documents_file:
+      type: object
+      x-c2j-artifact-file: true
+    title: {type: string, minLength: 1, maxLength: 120}
+    model:
+      type: [string, 'null']
+      default: '${{ context.config.?ask_model.orValue(null) }}'
+    api_base_url:
+      type: [string, 'null']
+      default: '${{ context.config.?ask_api_base_url.orValue(null) }}'
+    provider:
+      type: [string, 'null']
+      default: '${{ context.config.?ask_provider.orValue(null) }}'
+    api_key:
+      type: string
+      x-secret: true
+      default: '${{ context.secrets.?ask_api_key.orValue(null) }}'
+    cache_mode:
+      type: [string, 'null']
+      default: '${{ context.config.?ask_cache_mode.orValue(null) }}'
+    exploration:
+      type: object
+      additionalProperties: false
+      properties:
+        depth: {type: integer, minimum: 0, maximum: 6}
+        target_questions: {type: integer, minimum: 8, maximum: 256}
+        max_questions: {type: integer, minimum: 16, maximum: 256}
+        max_requests: {type: integer, minimum: 2, maximum: 96}
+        timeout_seconds: {type: integer, minimum: 30, maximum: 1200}
+        token_targets:
+          type: object
+          additionalProperties: false
+          properties:
+            input: &positive_integer {type: integer, minimum: 1, maximum: 9007199254740991}
+            cached_input: *positive_integer
+            output: *positive_integer
+output_schema:
+  type: object
+  additionalProperties: false
+  required: [packet]
+  properties:
+    packet:
+      type: object
+      additionalProperties: false
+      required: [schema_version, packet_id, questions, exploration]
+      properties:
+        schema_version: {const: 1}
+        packet_id: {type: string, pattern: '^[a-f0-9]{32}$'}
+        questions:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, version, topic, text, why, options, requires, sources, priority]
+            properties:
+              id: &question_id {type: string, pattern: '^[a-z][a-z0-9_-]{0,63}$'}
+              version: {type: string, pattern: '^[a-f0-9]{64}$'}
+              topic: {type: string, minLength: 1, maxLength: 60}
+              text: {type: string, minLength: 1, maxLength: 280}
+              why: {type: string, minLength: 1, maxLength: 400}
+              options:
+                type: array
+                minItems: 2
+                maxItems: 3
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [id, label]
+                  properties:
+                    id: &option_id {type: string, pattern: '^[a-z][a-z0-9_-]{0,47}$'}
+                    label: {type: string, minLength: 1, maxLength: 150}
+              requires:
+                type: array
+                maxItems: 6
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [question_id, option_id]
+                  properties:
+                    question_id: *question_id
+                    option_id: *option_id
+              sources: {type: array, minItems: 1, maxItems: 12, uniqueItems: true, items: {type: string}}
+              priority: {type: integer, minimum: 1, maximum: 5}
+        exploration:
+          type: object
+          additionalProperties: false
+          required: [settings, stop_reason, audit_status, branches, budget_reasons, requests_started, reported_tokens, missing_usage_attempts]
+          properties:
+            settings:
+              type: object
+              additionalProperties: false
+              required: [depth, target_questions, max_questions, max_requests, timeout_seconds, token_targets]
+              properties:
+                depth: {type: integer, minimum: 0, maximum: 6}
+                target_questions: {type: integer, minimum: 8, maximum: 256}
+                max_questions: {type: integer, minimum: 16, maximum: 256}
+                max_requests: {type: integer, minimum: 2, maximum: 96}
+                timeout_seconds: {type: integer, minimum: 30, maximum: 1200}
+                token_targets: {type: object, additionalProperties: false, properties: {input: *positive_integer, cached_input: *positive_integer, output: *positive_integer}}
+            stop_reason: {enum: [frontier_closed, target_reached, budget_limit]}
+            audit_status: {enum: [provider_audited, local_validated]}
+            requests_started: {type: integer, minimum: 0, maximum: 96}
+            branches:
+              type: array
+              maxItems: 768
+              items:
+                type: object
+                additionalProperties: false
+                required: [question_id, option_id, disposition]
+                properties:
+                  question_id: *question_id
+                  option_id: *option_id
+                  disposition: {enum: [expanded, no_follow_up, depth_boundary, target_boundary, budget_boundary, audit_added]}
+            budget_reasons:
+              type: array
+              items:
+                oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [kind]
+                    properties:
+                      kind: {enum: [request_limit, time_limit, question_limit, output_limit]}
+                  - type: object
+                    additionalProperties: false
+                    required: [kind, token_type]
+                    properties:
+                      kind: {enum: [token_target, usage_unavailable]}
+                      token_type: {enum: [input, cached_input, output]}
+            reported_tokens:
+              type: object
+              additionalProperties: false
+              required: [input, cached_input, output]
+              properties:
+                input: &reported {type: [integer, 'null'], minimum: 0}
+                cached_input: *reported
+                output: *reported
+            missing_usage_attempts:
+              type: object
+              additionalProperties: false
+              required: [input, cached_input, output]
+              properties:
+                input: &missing {type: integer, minimum: 0, maximum: 96}
+                cached_input: *missing
+                output: *missing

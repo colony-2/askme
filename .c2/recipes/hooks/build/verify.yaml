@@ -1,0 +1,55 @@
+schema_version: 2
+id: ask-build-verify
+input_schema:
+  api_version: {type: string, required: true}
+  request: {type: string, required: true}
+  target_directory: {type: string, required: true}
+  candidate: {type: string, required: true}
+  base: {type: string, required: true}
+  documents: {type: artifact_map, default_value: {}}
+  settings: {type: artifact, required: false}
+inputs:
+  candidate: '${{ inputs.candidate }}'
+sequence:
+  - id: verify_candidate
+    op: command_execution
+    const: true
+    execution_needs:
+      base: ubuntu-26.04-arm64
+      packages:
+        - nix:github:NixOS/nixpkgs/2ad48bb4ab952d317de4a966aa0af5822c5d3d34#chromium
+        - nix:github:NixOS/nixpkgs/2ad48bb4ab952d317de4a966aa0af5822c5d3d34#dejavu_fonts
+      python:
+        requires-python: '>=3.11'
+        dependencies: [playwright==1.61.0, PyYAML==6.0.3, pytest==9.0.3]
+    inputs:
+      timeout: 8m
+      env:
+        REPO: '${{ context.environment.op.worktree_path }}'
+        OUTBOX: '${{ context.environment.op.outbox }}'
+        CANDIDATE: '${{ inputs.candidate }}'
+        ASK_VERIFY_FONT_PACKAGE: 'github:NixOS/nixpkgs/2ad48bb4ab952d317de4a966aa0af5822c5d3d34#dejavu_fonts'
+      run: |
+        if bash -euo pipefail -c '
+          actual=$(git -C "$REPO" rev-parse HEAD)
+          printf "Candidate: %s\nWorktree HEAD: %s\n" "$CANDIDATE" "$actual"
+          if [[ "$CANDIDATE" != "$actual" ]]; then
+            printf "Refusing to verify a different commit.\n" >&2
+            exit 1
+          fi
+          scratch=$(mktemp -d)
+          trap "rm -rf -- \"$scratch\"" EXIT
+          mkdir "$scratch/source"
+          git -C "$REPO" archive "$CANDIDATE" | tar -x -C "$scratch/source"
+          cd "$scratch/source"
+          python3 tests/integration/verify_candidate.py "$scratch"
+        ' > "$OUTBOX/verify.log" 2>&1; then
+          printf passed
+        else
+          printf failed
+        fi
+outputs:
+  api_version: c2.build-hook/v1
+  status: '${{ sequence.verify_candidate.outputs.stdout }}'
+  summary: '${{ "Ask packet, packed card, and host navigation checks " + sequence.verify_candidate.outputs.stdout + ". See verify.log." }}'
+  artifact_refs: '${{ {"verify.log": sequence.verify_candidate.artifacts["verify.log"]} }}'

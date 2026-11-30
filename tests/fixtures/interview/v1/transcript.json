@@ -1,0 +1,20 @@
+{
+  "prepare:": {"questions": [
+    {"id":"frequency","topic":"Alerts","text":"How soon should alerts arrive?","why":"Timing changes how quickly people can act and how often they’re interrupted.","options":[{"id":"immediate","label":"Right away"},{"id":"daily","label":"Daily digest"},{"id":"weekly","label":"End of week"}],"requires":[],"sources":["alerts.md"],"priority":5},
+    {"id":"uncertain","topic":"Alerts","text":"Would a sample alert help you decide?","why":"A preview can make the timing choices easier to compare.","options":[{"id":"preview","label":"Show a preview"},{"id":"skip","label":"Skip it"}],"requires":[{"question_id":"frequency","option_id":"not_sure"}],"sources":["alerts.md"],"priority":3},
+    {"id":"redundant","topic":"Delivery","text":"Do you want notifications?","why":"This asks about a similar preference.","options":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}],"requires":[],"sources":["alerts.md"],"priority":1},
+    {"id":"redundant_child","topic":"Delivery","text":"Would you keep these on?","why":"This follows the redundant question.","options":[{"id":"keep","label":"Keep them"},{"id":"off","label":"Turn off"}],"requires":[{"question_id":"redundant","option_id":"yes"}],"sources":["alerts.md"],"priority":1}
+  ]},
+  "expand:frequency=immediate": {"questions":[
+    {"id":"channel","topic":"Live alerts","text":"Where should immediate alerts appear?","why":"The channel affects whether someone sees an alert in time.","options":[{"id":"push","label":"Push notification"},{"id":"email","label":"Email"}],"requires":[],"sources":["alerts.md"],"priority":4}
+  ]},
+  "expand:frequency=daily": {"questions":[
+    {"id":"digest","topic":"Daily digest","text":"When should the daily digest arrive?","why":"The right timing makes it more likely that people read the digest.","options":[{"id":"morning","label":"Morning"},{"id":"evening","label":"Evening"}],"requires":[],"sources":["alerts.md"],"priority":4}
+  ]},
+  "expand:channel=push,frequency=immediate": {"questions":[
+    {"id":"quiet","topic":"Quiet hours","text":"Should push alerts pause overnight?","why":"Pausing notifications protects sleep but delays alerts until morning.","options":[{"id":"pause","label":"Pause overnight"},{"id":"always","label":"Always deliver"}],"requires":[{"question_id":"channel","option_id":"push"}],"sources":["alerts.md"],"priority":4}
+  ]},
+  "audit:": {"retire":["redundant"],"questions":[
+    {"id":"history","topic":"History","text":"How long should readers be able to find old alerts?","why":"A longer history makes older decisions easier to trace.","options":[{"id":"month","label":"One month"},{"id":"year","label":"One year"}],"requires":[],"sources":["history.md"],"priority":3}
+  ]}
+}

@@ -1,0 +1,8 @@
+{
+  "frequency": [],
+  "uncertain": [{"question_id":"frequency","option_id":"not_sure"}],
+  "channel": [{"question_id":"frequency","option_id":"immediate"}],
+  "digest": [{"question_id":"frequency","option_id":"daily"}],
+  "quiet": [{"question_id":"channel","option_id":"push"},{"question_id":"frequency","option_id":"immediate"}],
+  "history": []
+}

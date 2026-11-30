@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prepared interview — independent host</title>
+<script>
+  if (!new URLSearchParams(location.search).has('host-css')) {
+    const stylesheet = document.createElement('link');
+    stylesheet.rel = 'stylesheet';
+    stylesheet.href = '/index.css';
+    document.head.append(stylesheet);
+  }
+</script>
+<style>
+  body { margin: 0; color: #233542; font: 1rem/1.5 system-ui, sans-serif; }
+  main { box-sizing: border-box; width: min(100%, 740px); margin: 8vh auto 0; padding: 0 20px 24px; }
+  main.narrow { max-width: 390px; }
+  main > div + div, nav { margin-top: 1rem; }
+  nav button + button { margin-left: 0.5rem; }
+  .host-question { color: #643478; font-size: 1.5rem; }
+  .host-immediate { color: #442065; background: #f4eaff; border-radius: 1rem; }
+  .host-daily { color: #fff; background: #1a5344; border-radius: 0; }
+  .host-immediate:focus-visible, .host-daily:focus-visible { outline: 3px solid #3146ad; outline-offset: 2px; }
+  .host-selected { font-weight: 750; }
+</style>
+<main id="host"></main>
+<script src="/index.js" defer></script>
+</html>

@@ -118,6 +118,12 @@ Configuration:
 
 Increase the target/cap and depth to experiment with hundreds of candidates. Exploration stops at its target, depth, or when branches are exhausted, then audits coverage. Limits are recorded per preparation. Explicit call-limit stops are shown separately from API failures and offer **Continue with 20 more calls**. There is no default 40-call budget or per-answer speculation allowance in prepared rounds.
 
+## Reuse outside Ask
+
+- [`ops/question-set`](ops/question-set/README.md) prepares one versioned, walkable interview packet from named Markdown. A budget stop returns the validated questions already prepared, with shortened paths marked.
+- [`@askme/interview-card`](packages/interview-card/README.md) renders one question at a time in a React 18 host. The host selects questions and stores answers; the card does not call Ask or a model.
+- [Integration checks](tests/integration/README.md) show how to pass the actual op output to a clean host installed from the tarball.
+
 ## Validation
 
 ```sh

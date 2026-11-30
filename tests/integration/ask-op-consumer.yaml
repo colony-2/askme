@@ -1,0 +1,19 @@
+schema_version: 2
+id: ask-question-set-external-check
+version: '1.0.0'
+input_schema:
+  exploration:
+    type: object
+    default_value: {}
+inputs:
+  exploration: '${{ inputs.exploration }}'
+sequence:
+  - id: prepare_interview
+    op: git+https://github.com/colony-2/askme.git//ops/question-set@CANDIDATE_FULL_SHA
+    timeout: 25m
+    inputs:
+      documents_file: '${{ context.artifacts["documents.json"] }}'
+      exploration: '${{ inputs.exploration }}'
+      api_key: '${{ context.secrets.ask_api_key }}'
+outputs:
+  packet: '${{ sequence.prepare_interview.outputs.packet }}'

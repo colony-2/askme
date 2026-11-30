@@ -1,0 +1,16 @@
+{
+  "name": "@askme/interview-card",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./style.css": "./dist/style.css"
+  },
+  "types": "./dist/index.d.ts",
+  "files": ["dist/"],
+  "scripts": {
+    "build": "tsc && node --input-type=module -e \"import {copyFileSync} from 'node:fs'; copyFileSync('src/style.css', 'dist/style.css');\""
+  },
+  "peerDependencies": { "react": "^18.3.1", "react-dom": "^18.3.1" },
+  "devDependencies": { "@types/react": "18.3.28", "react": "18.3.1", "react-dom": "18.3.1", "typescript": "5.9.3" }
+}

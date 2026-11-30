@@ -1,0 +1,62 @@
+recipe: ask-op-local.yaml
+live: true
+cases:
+  - id: stored-documents-and-budget-stop
+    type: integration_case
+    runtime: &local_runtime
+      cells: &local_cells
+        root:
+          file_sources:
+            ops/question-set/main.py: ../../ops/question-set/main.py
+            ops/question-set/op.yaml: ../../ops/question-set/op.yaml
+            ops/question-set/packet.py: ../../ops/question-set/packet.py
+      secrets: &local_secrets
+        ask_api_key: synthetic-key
+      config:
+        ask_model: fixture-model
+        ask_api_base_url: https://localhost:8443/v1
+    inputs:
+      exploration:
+        max_requests: 2
+    mocks: &local_mocks
+      ops:
+        - match: {node_path: 'ask-question-set-local-check/docs'}
+          behavior:
+            mode: return
+            outputs: {}
+            effects:
+              artifact_files: {documents.json: ../fixtures/interview/v1/documents.json}
+        - match: {node_path: 'ask-question-set-local-check/prepare_interview'}
+          behavior: {mode: passthrough}
+    assertions:
+      - {type: output_equals, path: packet.schema_version, value: 1}
+      - {type: output_equals, path: packet.exploration.audit_status, value: local_validated}
+      - {type: output_equals, path: packet.exploration.stop_reason, value: budget_limit}
+      - {type: output_equals, path: packet.exploration.budget_reasons, value: [{kind: request_limit}]}
+      - {type: output_equals, path: packet.exploration.requests_started, value: 2}
+      - {type: output_equals, path: packet.exploration.reported_tokens.cached_input, value: 40}
+      - type: cel_true
+        expr: 'size(outputs.tokens) == 3 && outputs.tokens.filter(t, t.labels.token_type == "input")[0].value == 180'
+  - id: stored-documents-and-audit
+    type: integration_case
+    runtime: *local_runtime
+    mocks: *local_mocks
+    assertions:
+      - {type: output_equals, path: packet.exploration.audit_status, value: provider_audited}
+      - {type: output_equals, path: packet.exploration.requests_started, value: 17}
+      - type: cel_true
+        expr: 'outputs.packet.questions.map(question, question.id) == ["frequency", "uncertain", "channel", "digest", "quiet", "history"]'
+  - id: ordinary-provider-failure-retains-usage
+    type: integration_case
+    runtime:
+      cells: *local_cells
+      secrets: *local_secrets
+      config:
+        ask_model: fixture-model
+        ask_api_base_url: https://localhost:8444/v1
+    mocks: *local_mocks
+    assertions:
+      - type: cel_true
+        expr: 'outputs.packet == null && size(outputs.tokens) == 3'
+      - type: cel_true
+        expr: 'outputs.tokens.all(t, t.labels.provider == "openai_compatible" && t.labels.model == "fixture-model") && outputs.tokens.filter(t, t.labels.token_type == "input")[0].value == 270 && outputs.tokens.filter(t, t.labels.token_type == "cached_input")[0].value == 60 && outputs.tokens.filter(t, t.labels.token_type == "output")[0].value == 30'

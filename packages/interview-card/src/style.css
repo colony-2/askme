@@ -1,0 +1,54 @@
+:where(.ask-interview) {
+  container-type: inline-size;
+}
+
+:where(.ask-interview .ask-interview-question) {
+  margin: 0 0 0.85rem;
+  font-size: clamp(1.25rem, 4cqi, 1.75rem);
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+:where(.ask-interview .ask-interview-answers) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+:where(.ask-interview .ask-interview-answer) {
+  box-sizing: border-box;
+  max-inline-size: 100%;
+  min-block-size: 44px;
+  padding: 0.5rem 0.85rem;
+  border: 1px solid currentColor;
+  border-radius: 0.4rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1.35;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+:where(.ask-interview .ask-interview-answer[aria-pressed="true"]) {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+:where(.ask-interview .ask-interview-answer[aria-disabled="true"]) {
+  opacity: 0.65;
+  cursor: default;
+}
+
+:where(.ask-interview .ask-interview-answer:focus-visible, .ask-interview .ask-interview-question:focus-visible) {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+@container (max-width: 28rem) {
+  :where(.ask-interview .ask-interview-answers) {
+    flex-direction: column;
+  }
+}

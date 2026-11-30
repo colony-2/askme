@@ -1,0 +1,29 @@
+schema_version: 2
+id: ask-question-set-local-check
+version: '1.0.0'
+input_schema:
+  exploration:
+    type: object
+    default_value: {}
+inputs:
+  exploration: '${{ inputs.exploration }}'
+sequence:
+  - id: docs
+    op: command_execution
+    inputs:
+      run: 'true'
+  - id: prepare_interview
+    op: ./ops/question-set
+    timeout: 25m
+    inputs:
+      documents_file: '${{ sequence.docs.artifacts["documents.json"] }}'
+      exploration: '${{ inputs.exploration }}'
+      api_key: '${{ context.secrets.ask_api_key }}'
+    catch:
+      - id: provider_failure
+        when: failure_message_contains(failure, 'Provider returned an HTTP error')
+        continue:
+          outputs: {packet: null}
+outputs:
+  packet: '${{ sequence.prepare_interview.outputs.packet }}'
+  tokens: '${{ context.metrics.series["llm_tokens_total"] }}'
