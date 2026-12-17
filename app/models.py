@@ -28,10 +28,27 @@ class Document(StrictModel):
         return value
 
 
+class SourceDocument(StrictModel):
+    name: str = Field(min_length=1, max_length=200)
+    content: str = Field(default='', max_length=120_000)
+    attachment_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
+
+    @model_validator(mode='after')
+    def validate_source(self):
+        from .attachments import validate_filename
+        validate_filename(self.name)
+        if not self.attachment_id and not self.content:
+            raise ValueError('Supply document text or an uploaded file.')
+        if self.attachment_id and self.content:
+            raise ValueError('Supply either document text or an uploaded file, not both.')
+        return self
+
+
 class NewSession(StrictModel):
+    request_id: str | None = Field(default=None, min_length=8, max_length=100)
     title: str = Field(default="Archiving unused cells", min_length=1, max_length=120)
     provider: Literal["demo", "api"] = "demo"
-    documents: list[Document] = Field(default_factory=list, max_length=12)
+    documents: list[SourceDocument] = Field(default_factory=list, max_length=12)
 
     @model_validator(mode="after")
     def valid_documents(self):
@@ -217,3 +234,14 @@ class PlannerReply(StrictModel):
 class FeedbackSubmission(StrictModel):
     package_id: str = Field(min_length=1, max_length=64)
     request_id: str = Field(min_length=8, max_length=100)
+
+
+class RewindInput(StrictModel):
+    request_id: str = Field(min_length=8, max_length=100)
+    answer_id: str | None = Field(default=None, max_length=100)
+
+
+class AnswerNavigationInput(StrictModel):
+    request_id: str = Field(min_length=8, max_length=100)
+    cursor: str = Field(min_length=1, max_length=100)
+    expected_version: int

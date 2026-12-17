@@ -262,3 +262,214 @@ def test_engine_forks_from_exact_persisted_parent(engine):
     assert history[:-1]==parent
     assert 'child_1_b' not in str(history)
     assert state['answers']==[]
+
+
+def test_parallel_exploration_warms_parent_then_forks_without_duplicates(engine):
+    class Controlled:
+        def __init__(self): self.started=[]; self.gates=[]
+        async def generate(self, kind, context):
+            if kind=='prepare':
+                qs=[card('one'),card('two')]
+            else:
+                assert kind=='expand'  # Audit must not race running children.
+                self.started.append(copy.deepcopy(context['_history']))
+                gate=asyncio.Event();self.gates.append(gate)
+                await gate.wait()
+                qs=[]
+            output=Generation.model_validate({'summary':'Prepared','questions':qs})
+            return output, {'_conversation':context['_history']+[{'role':'assistant','content':output.model_dump_json()}]}
+    provider=Controlled();engine.providers['demo']=provider;engine.prefetch_concurrency=3
+    state=engine.create(NewSession(documents=[{'name':'input.md','content':'Behavior'}]))
+    sid=state['id']
+    async def run():
+        await engine.run_job(sid,'prepare')
+        engine.schedule(engine.store.get(sid));engine.schedule(engine.store.get(sid))
+        await asyncio.sleep(0)
+        assert len(provider.started)==1  # Warm one child, not all cold siblings.
+        engine.schedule(engine.store.get(sid));await asyncio.sleep(0)
+        assert len(provider.started)==1
+        provider.gates[0].set()
+        await asyncio.gather(*engine.tasks.values())
+        engine.schedule(engine.store.get(sid));await asyncio.sleep(0)
+        assert len(provider.started)==4  # The other three are all in flight.
+        assert all(h[:-1]==provider.started[0][:-1] for h in provider.started)
+        assert len({h[-1]['content'] for h in provider.started})==4
+        assert len([t for t in engine.tasks.values() if not t.done()])==3
+        engine.schedule(engine.store.get(sid));await asyncio.sleep(0)
+        assert len(provider.started)==4
+        assert engine.store.get(sid)['phase']=='preparing'
+        await engine.stop()
+    asyncio.run(run())
+
+
+def test_retry_keeps_completed_branches(engine):
+    from app.provider import DemoProvider
+    class Flaky:
+        calls=0
+        async def generate(self,kind,context):
+            if kind=='expand':
+                self.calls+=1
+                if self.calls==3: raise ProviderError('Test failure')
+            return await DemoProvider().generate(kind,context)
+    engine.providers['demo']=Flaky()
+    sid=engine.create(NewSession())['id']
+    async def until_error():
+        for _ in range(50):
+            state=engine.store.get(sid)
+            if state['error']: return state
+            engine.schedule(state);await asyncio.gather(*engine.tasks.values())
+        pytest.fail('Expected failure')
+    failed=asyncio.run(until_error())
+    completed=set(failed['preparation']['expanded'])
+    assert completed
+    engine.action(sid,'retry')
+    done=drain(engine,sid)
+    assert completed <= set(done['preparation']['expanded'])
+    assert sum(j['kind']=='prepare' for j in done['jobs'])==1
+    assert len(done['preparation']['expanded'])==len(set(done['preparation']['expanded']))
+
+
+def test_rewind_any_answer_and_repeatedly_to_start_reuses_questions(engine):
+    from app.models import RewindInput
+    state=prepared(engine);first=copy.deepcopy(select_card(state));calls=state['calls']
+    for _ in range(3): state=answer(engine,state)
+    old=copy.deepcopy(state['answers']);stale_card=copy.deepcopy(select_card(state))
+    request=RewindInput(request_id='rewind-second',answer_id=old[1]['id'])
+    state=engine.rewind(state['id'],request)
+    assert [a['id'] for a in active_answers(state)]==[old[0]['id']]
+    assert select_card(state)['id']==old[1]['question_id']
+    assert len(state['answers'])==3 and state['calls']==calls
+    assert engine.rewind(state['id'],request)['epoch']==state['epoch']
+    with pytest.raises(ValueError,match='card changed'):
+        engine.answer(state['id'],AnswerInput(question_id=stale_card['id'],question_version=stale_card['version'],
+                                              option_id=stale_card['options'][0]['id'],request_id='late-device-answer'))
+    for _ in range(8):
+        state=engine.rewind(state['id'],RewindInput(request_id=uuid.uuid4().hex))
+        assert not active_answers(state)
+        assert select_card(state)['text']==first['text']
+        assert state['calls']==calls
+        state=answer(engine,state)
+    assert len(state['answers'])==11
+
+
+def test_rewind_cancels_assessment_and_preserves_original_package(engine):
+    from app.models import RewindInput
+    state=prepared(engine);state=answer(engine,state);sid=state['id']
+    class Held:
+        async def generate(self,kind,context):
+            assert kind=='assess'
+            started.set()
+            await asyncio.Event().wait()
+    async def run():
+        nonlocal started
+        started=asyncio.Event();engine.providers['demo']=Held()
+        engine.action(sid,'submit_round');engine.schedule(engine.store.get(sid))
+        await started.wait()
+        state=engine.rewind(sid,RewindInput(request_id='rewind-assessment'))
+        await asyncio.gather(*engine.tasks.values())
+        engine.schedule(engine.store.get(sid))
+        assert not engine.tasks
+        return engine.store.get(sid)
+    started=None
+    result=asyncio.run(run())
+    assert result['phase']=='ready' and not active_answers(result)
+    assert result['jobs'][-1]['status']=='interrupted'
+    assert select_card(result)['id']=='archive_behavior'
+
+
+def test_rewind_revised_choice_restores_previous_preference(engine):
+    from app.models import RewindInput
+    state=prepared(engine);state=answer(engine,state,'keep_running')
+    original=copy.deepcopy(state['answers'][0])
+    state=answer(engine,state,'none_fit',rejection_reason='missing_option')
+    engine.action(state['id'],'submit_round');state=drain(engine,state['id'])
+    state=engine.planner_reply(state['id'],PlannerReply(request_id='rewind-planner-input',bundle_version=state['bundle_version'],
+        message='New constraints require a revised job behavior.',resolves=[q['id'] for q in state['planner_questions']]))
+    state=drain(engine,state['id']);changed=copy.deepcopy(select_card(state))
+    state=answer(engine,state);latest=state['answers'][-1]
+    assert not state['answers'][0]['active']
+    calls=state['calls']
+    state=engine.rewind(state['id'],RewindInput(request_id='rewind-revised-answer',answer_id=latest['id']))
+    assert state['answers'][0]['active']
+    assert state['answers'][0]['option_id']==original['option_id']
+    assert select_card(state)['id']==changed['id']
+    assert state['calls']==calls
+
+
+def navigate(engine, state, cursor):
+    from app.models import AnswerNavigationInput
+    return engine.navigate_answers(state['id'], AnswerNavigationInput(
+        cursor=cursor, expected_version=state['version'], request_id=uuid.uuid4().hex))
+
+
+def test_answer_history_restores_exact_responses_and_invalidates_changed_future(engine):
+    state = prepared(engine)
+    calls = state['calls']
+    engine.public(state)
+    initial = state['navigation']['nodes'][0]['id']
+    state = answer(engine, state, 'none_fit', rejection_reason='other', response_text='My own choice')
+    submitted = copy.deepcopy(active_answers(state))
+    end = state['navigation']['nodes'][-1]['id']
+    state = navigate(engine, state, initial)
+    assert not active_answers(state)
+    assert engine.public(state)['navigation']['nodes'][0]['exception']
+    state = navigate(engine, state, end)
+    assert active_answers(state) == submitted
+    assert state['calls'] == calls
+    state = navigate(engine, state, initial)
+    state = answer(engine, state)
+    with pytest.raises(ValueError, match='replaced'):
+        navigate(engine, state, end)
+    assert len(active_answers(state)) == 1
+    assert len(state['answers']) == 2  # Replaced response retained for audit.
+    assert state['calls'] == calls
+
+
+def test_navigation_survives_restart_and_rejects_stale_client(engine):
+    from app.models import AnswerNavigationInput
+    state = prepared(engine)
+    state = answer(engine, state)
+    state = answer(engine, state)
+    public = engine.public(state)
+    start, end = public['navigation']['nodes'][0]['id'], public['navigation']['nodes'][-1]['id']
+    old_version = state['version']
+    reopened = Engine(engine.store)
+    state = navigate(reopened, state, start)
+    with pytest.raises(ValueError, match='changed'):
+        reopened.navigate_answers(state['id'], AnswerNavigationInput(
+            cursor=end, expected_version=old_version, request_id=uuid.uuid4().hex))
+    state = navigate(reopened, state, end)
+    assert len(active_answers(state)) == 2
+    # A normal rewind still finds the refreshed card versions in saved packages.
+    from app.models import RewindInput
+    state = answer(reopened, state)
+    state = reopened.rewind(state['id'], RewindInput(request_id=uuid.uuid4().hex,
+        answer_id=active_answers(state)[-1]['id']))
+    assert len(active_answers(state)) == 2
+
+
+def test_existing_session_gets_full_navigation_without_generation(engine):
+    state = prepared(engine)
+    state = answer(engine, state)
+    state = answer(engine, state)
+    state.pop('navigation', None)
+    engine.store.save(state)
+    calls = state['calls']
+    public = engine.public(state)
+    assert len(public['navigation']['nodes']) == 3
+    state = navigate(engine, state, public['navigation']['nodes'][0]['id'])
+    assert not active_answers(state) and state['calls'] == calls
+
+
+def test_same_answer_preserves_forward_branch(engine):
+    state = prepared(engine)
+    state = answer(engine, state)
+    state = answer(engine, state)
+    original = copy.deepcopy(active_answers(state))
+    nodes = copy.deepcopy(state['navigation']['nodes'])
+    state = navigate(engine, state, nodes[0]['id'])
+    state = answer(engine, state, original[0]['option_id'])
+    assert [n['id'] for n in state['navigation']['nodes']] == [n['id'] for n in nodes]
+    assert active_answers(state)[0] == original[0]
+    state = navigate(engine, state, nodes[-1]['id'])
+    assert active_answers(state) == original

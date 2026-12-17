@@ -1,5 +1,6 @@
 import asyncio
 import difflib
+import hashlib
 import io
 import json
 import logging
@@ -10,12 +11,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .engine import Engine
-from .models import AcceptInput, AnswerInput, NewSession, UndoInput, PlannerReply, FeedbackSubmission
+from .models import AcceptInput, AnswerInput, NewSession, UndoInput, PlannerReply, FeedbackSubmission, RewindInput, AnswerNavigationInput
 from .store import Store
+from .attachments import save_file, get_file, validate_filename, MAX_FILE_BYTES
 
 STATIC = Path(__file__).with_name('static')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
@@ -65,13 +67,16 @@ def create_app(db_path=None, providers=None):
             origin = request.headers.get('origin')
             if origin and origin.rstrip('/') != str(request.base_url).rstrip('/'):
                 return JSONResponse({'detail': 'Cross-origin writes are not supported'}, status_code=403)
-            if int(request.headers.get('content-length', '0')) > 1_000_000:
+            limit = MAX_FILE_BYTES if request.url.path == '/api/files' else 1_000_000
+            if int(request.headers.get('content-length', '0')) > limit:
                 return JSONResponse({'detail': 'Proposal upload is too large'}, status_code=413)
         response = await call_next(request)
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
         if request.url.path.startswith('/api/'):
             response.headers['Cache-Control'] = 'no-store'
+        elif request.url.path == '/' or request.url.path.startswith('/static/'):
+            response.headers['Cache-Control'] = 'no-cache'
         return response
 
     @app.get('/api/config')
@@ -79,10 +84,29 @@ def create_app(db_path=None, providers=None):
         return {'api_configured': bool(os.getenv('LLM_API_KEY') and os.getenv('LLM_MODEL')),
                 'model': os.getenv('LLM_MODEL', ''), 'default_provider': 'api' if os.getenv('LLM_API_KEY') and os.getenv('LLM_MODEL') else 'demo'}
 
+    @app.post('/api/files')
+    async def upload_file(request: Request, name: str):
+        validate_filename(name)
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > MAX_FILE_BYTES:
+                raise HTTPException(413, 'Files must be smaller than 49 MB.')
+            data.extend(chunk)
+        result = save_file(app.state.store, name, bytes(data))
+        logging.getLogger('synthesis').info(json.dumps({'event': 'file_received',
+            'name': name, 'size': result['size'], 'attachment_id': result['attachment_id']}))
+        return result
+
+    @app.get('/api/files/{attachment_id}')
+    async def download_file(attachment_id: str):
+        original = get_file(app.state.store, attachment_id)
+        return Response(original['data'], media_type='application/octet-stream',
+                        headers={'Content-Disposition': "attachment; filename*=UTF-8''" + quote(original['name'], safe='')})
+
     @app.get('/api/sessions')
     async def sessions():
         return [{'id': s['id'], 'title': s['title'], 'provider': s['provider'], 'updated_at': s['updated_at'],
-                 'phase': s.get('phase', 'ready'), 'round': s.get('round_number', 1),
+                 'phase': s.get('phase', 'ready'), 'round': s.get('round_number', 1), 'error': s.get('error'), 'calls': s['calls'],
                  'answered': len([a for a in s['answers'] if a['active']])}
                 for s in sorted(app.state.store.all(), key=lambda s: s['updated_at'], reverse=True)]
 
@@ -100,6 +124,14 @@ def create_app(db_path=None, providers=None):
     @app.post('/api/sessions/{sid}/answers')
     async def answer(sid: str, body: AnswerInput):
         return app.state.engine.public(app.state.engine.answer(sid, body))
+
+    @app.post('/api/sessions/{sid}/navigation')
+    async def navigate_answers(sid: str, body: AnswerNavigationInput):
+        return app.state.engine.public(app.state.engine.navigate_answers(sid, body))
+
+    @app.post('/api/sessions/{sid}/rewind')
+    async def rewind(sid: str, body: RewindInput):
+        return app.state.engine.public(app.state.engine.rewind(sid, body))
 
     @app.post('/api/sessions/{sid}/undo')
     async def undo(sid: str, body: UndoInput):
@@ -176,6 +208,7 @@ def create_app(db_path=None, providers=None):
             for item in artifacts:
                 archive.writestr('artifacts/' + item['id'] + '/' + item['name'], item['content'])
             archive.writestr('manifest.json', json.dumps({
+                'sources': [{k:v for k,v in doc.items() if k != 'content'} for doc in state['documents']],
                 'session_id': sid, 'phase': state.get('phase'), 'bundle_version': state.get('bundle_version'),
                 'artifacts': [{k:v for k,v in a.items() if k != 'content'} for a in artifacts],
                 'planner_questions': state.get('planner_questions', []), 'planner_replies': state.get('planner_replies', []),
@@ -183,6 +216,12 @@ def create_app(db_path=None, providers=None):
                                  state.get('preparations', []) + ([state['preparation']] if state.get('preparation') else [])]
             }, indent=2))
             for original, draft in zip(state['documents'], state['drafts']):
+                if original.get('attachment_id'):
+                    raw = get_file(app.state.store, original['attachment_id'])['data']
+                    if original['name'] not in {'manifest.json', 'decisions.json', 'generation-usage.json', 'review.json', 'activity.jsonl', 'EXPORT_README.txt'}:
+                        archive.writestr(original['name'], raw)
+                    archive.writestr('originals/' + original['name'], raw)
+                    continue
                 # Keep snapshot bytes exact. Export aliases as copies to preserve original links.
                 archive.writestr(draft['name'], draft['content'])
                 archive.writestr('originals/' + original['name'], original['content'])
@@ -206,7 +245,13 @@ def create_app(db_path=None, providers=None):
 
     @app.get('/')
     async def index():
-        return FileResponse(STATIC / 'index.html')
+        html = (STATIC / 'index.html').read_text()
+        for filename in ('style.css', 'practice-board.css', 'app.js'):
+            if f'/static/{filename}' not in html:
+                continue
+            version = hashlib.sha256((STATIC / filename).read_bytes()).hexdigest()[:16]
+            html = html.replace(f'/static/{filename}', f'/static/{filename}?v={version}')
+        return HTMLResponse(html)
 
     app.mount('/static', StaticFiles(directory=STATIC), name='static')
     return app

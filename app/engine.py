@@ -12,8 +12,8 @@ from pathlib import Path
 from .models import SPECIAL, REJECTION_REASONS, Finding, Generation
 from .provider import APIProvider, DemoProvider, ProviderError
 from .store import now
-from .diagnostics import Trace, current_trace
-from .usage import current_usage_reporter
+from .diagnostics import Trace, current_trace, current_file_reporter
+from .usage import current_usage_reporter, billing_usage
 from . import rounds
 from .prefixes import root_messages, text_message, stable_json
 
@@ -87,18 +87,27 @@ def missing_links(documents):
 class Engine:
     def __init__(self, store, providers=None):
         self.store = store
-        self.providers = providers or {'demo': DemoProvider(), 'api': APIProvider()}
+        self.providers = providers or {'demo': DemoProvider(), 'api': APIProvider(store)}
         self.tasks = {}
         self.loop_task = None
         self.stopping = False
-        self.semaphore = asyncio.Semaphore(2)
+        self.semaphore = asyncio.Semaphore(max(1, int(os.getenv('GENERATION_CONCURRENCY', '4'))))
+        self.prefetch_concurrency = max(1, min(16, int(os.getenv('PREFETCH_CONCURRENCY', '4'))))
         self.pool_cap = int(os.getenv('QUESTION_POOL_CAP', '128'))
         self.pool_target = min(int(os.getenv('QUESTION_POOL_TARGET', '64')), self.pool_cap)
         self.max_calls = max(0, int(os.getenv('MAX_LLM_CALLS', '0')))
         self.prefetch_ahead = max(0, int(os.getenv('PREFETCH_AHEAD_CALLS', '4')))
 
     def create(self, request):
-        docs = [d.model_dump() for d in request.documents]
+        signature = digest(request.model_dump(exclude={'request_id'}))
+        if request.request_id:
+            for existing in self.store.all():
+                if existing.get('creation_request_id') == request.request_id:
+                    if existing.get('creation_signature') != signature:
+                        raise ValueError('This creation request was already used for different inputs.')
+                    return existing
+        from .attachments import resolve_sources
+        docs = resolve_sources(self.store, request.documents)
         if not docs:
             docs = [{'name': p.name, 'content': p.read_text()} for p in sorted((ROOT / 'reviews/archive').glob('*.md'))]
         if not docs:
@@ -112,17 +121,21 @@ class Engine:
                  'force': False, 'review_requested': False, 'review': None, 'reviews': [],
                  'acceptances': [], 'edits': [], 'findings': [], 'ready_for_review': False,
                  'missing_links': missing_links(docs), 'requests': {}, 'last_answer_at': time.time()}
+        state.update(creation_request_id=request.request_id, creation_signature=signature)
         rounds.initialize(state)
         self.store.save(state, [('imported', f'Imported {len(docs)} documents. {len(state["missing_links"])} unavailable local references.', {'provider': request.provider})])
         return state
 
     def public(self, state):
+        if self.ensure_navigation(state):
+            self.store.save(state)
         card = select_card(state)
         available = candidates(state)
         active = active_answers(state)
         running = [j for j in state['jobs'] if j['status'] == 'running']
         topics = list(dict.fromkeys(q['topic'] for q in state['questions']))
         return {k: state[k] for k in ['id', 'title', 'provider', 'created_at', 'updated_at', 'version', 'paused', 'error', 'bootstrapped', 'review_requested', 'review', 'ready_for_review', 'missing_links', 'calls', 'max_calls']} | {
+            'navigation': self.public_navigation(state),
             'phase': state.get('phase', 'ready'), 'round_number': state.get('round_number', 1),
             'bundle_version': state.get('bundle_version', 1), 'package_id': (state.get('package') or {}).get('id'),
             'coverage': rounds.coverage(state) if state.get('workflow_version') == 3 else None,
@@ -135,13 +148,98 @@ class Engine:
                        'pool': len(state['questions']), 'pending': len([a for a in active if a['seq'] > state['watermark']])},
             'topics': [{'name': t, 'answered': sum(a['topic'] == t for a in active)} for t in topics],
             'jobs': running, 'answers': active, 'findings': state['findings'],
-            'usage_history': [{k: j[k] for k in (
+            'usage_history': [billing_usage({k: j[k] for k in (
                 'id', 'kind', 'round', 'status', 'started_at', 'elapsed_seconds', 'model',
                 'input_tokens', 'cached_input_tokens', 'output_tokens', 'http_requests',
-                'repair_attempts', 'usage_attempts', 'usage_missing') if k in j} for j in state['jobs']],
+                'repair_attempts', 'usage_attempts', 'usage_missing') if k in j}) for j in state['jobs']],
             'documents': state['drafts'], 'originals': state['documents'], 'edits': state['edits'],
             'acceptances': state['acceptances'],
         }
+
+    # Checkpoints contain interview state only, never documents or provider jobs.
+    NAV_FIELDS = ('questions', 'answers', 'package', 'round_number', 'phase', 'paused',
+                  'error', 'review', 'review_requested', 'current', 'topic', 'show_details',
+                  'ready_for_review', 'force', 'watermark')
+
+    def navigation_signature(self, state):
+        return digest([state.get('package'), [a['id'] for a in active_answers(state)],
+                       state.get('phase'), state.get('paused'), state.get('show_details')])
+
+    def navigation_checkpoint(self, state):
+        select_card(state)
+        return {'id': uid(), 'exception': False,
+                'snapshot': copy.deepcopy({k: state.get(k) for k in self.NAV_FIELDS})}
+
+    def ensure_navigation(self, state):
+        if state.get('workflow_version') != 3 or state.get('phase') != 'ready' or not state.get('package'):
+            return False
+        signature = self.navigation_signature(state)
+        if state.get('navigation', {}).get('signature') == signature:
+            return False
+        # Older saved sessions also get a path back through their actual answers.
+        from .models import RewindInput
+        nodes = []
+        for answer in active_answers(state):
+            prior = self._rewind_state(copy.deepcopy(state), RewindInput(
+                request_id=uid(), answer_id=answer['id']))
+            node = self.navigation_checkpoint(prior)
+            node['exception'] = bool(answer.get('rejection_reason'))
+            node['answer'] = copy.deepcopy(answer)
+            nodes.append(node)
+        nodes.append(self.navigation_checkpoint(state))
+        state['navigation'] = {'nodes': nodes, 'index': len(nodes)-1, 'signature': signature}
+        return True
+
+    def record_navigation(self, state, answer):
+        nav = state.get('navigation')
+        if not nav:
+            return
+        # A new answer replaces the forward branch; inactive answers stay audited.
+        nav['nodes'] = nav['nodes'][:nav['index']+1]
+        nav['nodes'][-1]['exception'] = bool(answer.get('rejection_reason'))
+        nav['nodes'][-1]['answer'] = copy.deepcopy(answer)
+        nav['nodes'].append(self.navigation_checkpoint(state))
+        nav['index'] += 1
+        nav['signature'] = self.navigation_signature(state)
+
+    def public_navigation(self, state):
+        nav = state.get('navigation')
+        if not nav or state.get('phase') != 'ready':
+            return None
+        return {'index': nav['index'], 'nodes': [
+            {'id': n['id'], 'exception': n['exception'], 'question_id': n['snapshot']['current'], 'answer': n.get('answer')}
+            for n in nav['nodes']]}
+
+    def navigate_answers(self, sid, request):
+        state = self.store.get(sid)
+        if request.request_id in state['requests']:
+            return state
+        if state['version'] != request.expected_version or state.get('phase') != 'ready':
+            raise ValueError('This session changed. Refresh before navigating saved answers.')
+        self.ensure_navigation(state)
+        nav = state['navigation']
+        index = next((i for i, node in enumerate(nav['nodes']) if node['id'] == request.cursor), None)
+        if index is None:
+            raise ValueError('That forward path was replaced by a changed answer.')
+        snapshot = copy.deepcopy(nav['nodes'][index]['snapshot'])
+        # Keep every historical response, even ones beyond the restored cursor.
+        known = {a['id'] for a in snapshot['answers']}
+        snapshot['answers'].extend(dict(a, active=False) for a in state['answers'] if a['id'] not in known)
+        state.update(snapshot)
+        state['version'] += 1
+        state['seq'] += 1
+        state['epoch'] += 1
+        for q in state['questions']:
+            q['version'] = digest([q['version'], state['epoch']])[:20]
+        replay = dict(state['package'], questions=copy.deepcopy([
+            q for q in state['questions'] if q['id'] in state['package']['question_ids']]))
+        rounds.artifact(state, 'question_package', f'navigation-{uid()}-questions.json', json.dumps(replay, indent=2))
+        nav['index'] = index
+        nav['signature'] = self.navigation_signature(state)
+        state['requests'][request.request_id] = request.cursor
+        self.store.save(state, [('answers_navigated', 'Moved through saved answers without generation.',
+                                 {'cursor': request.cursor, 'index': index})])
+        return state
 
     def answer(self, sid, answer):
         state = self.store.get(sid)
@@ -157,6 +255,17 @@ class Engine:
         options = {o['id']: o['label'] for o in card['options']} | SPECIAL
         if answer.option_id not in options:
             raise ValueError('Unknown answer option')
+        self.ensure_navigation(state)
+        nav = state.get('navigation')
+        if nav and nav['index']+1 < len(nav['nodes']):
+            prior = nav['nodes'][nav['index']].get('answer', {})
+            normalized = answer.rejection_reason if answer.rejection_reason in ('dont_care', 'not_sure') else answer.option_id
+            if (prior.get('question_id') == answer.question_id and prior.get('option_id') == normalized
+                    and prior.get('rejection_reason') == answer.rejection_reason
+                    and prior.get('response_text', '') == answer.response_text):
+                from .models import AnswerNavigationInput
+                return self.navigate_answers(sid, AnswerNavigationInput(request_id=answer.request_id,
+                    cursor=nav['nodes'][nav['index']+1]['id'], expected_version=state['version']))
         state['seq'] += 1
         state['version'] += 1
         event = {'id': uid(), 'seq': state['seq'], 'question_id': card['id'], 'question_version': card['version'],
@@ -214,7 +323,76 @@ class Engine:
         removed = before - after - {card['id']}
         if removed:
             events.append(('questions_invalidated', f'{len(removed)} questions no longer eligible.', {'question_ids': sorted(removed)}))
+        self.record_navigation(state, event)
         self.store.save(state, events)
+        return state
+
+    def rewind(self, sid, request):
+        state = self.store.get(sid)
+        if request.request_id in state['requests']:
+            return state
+        state = self._rewind_state(state, request)
+        state.pop('navigation', None)
+        self.store.save(state, [('session_rewound', 'Returned to saved questions. Later answers remain in history but no longer apply.',
+                                {'before_answer_id':request.answer_id, 'package_id':state['package']['id']})])
+        for key, task in self.tasks.items():
+            if key[0] == sid and not task.done():
+                task.cancel()
+        return state
+
+    def _rewind_state(self, state, request):
+        packages = [a for a in state.get('artifacts', []) if a['kind'] == 'question_package']
+        if not packages:
+            raise ValueError('No saved question package is ready to replay yet.')
+        target = None
+        if request.answer_id:
+            target = next((a for a in active_answers(state) if a['id'] == request.answer_id), None)
+            if not target:
+                raise ValueError('That answer is no longer active. Refresh the saved choices.')
+        chosen = None
+        for entry in packages:
+            package = json.loads(entry['content'])
+            if target is None or any(q['id'] == target['question_id'] and q['version'] == target['question_version'] for q in package['questions']):
+                chosen = package
+                break
+        if chosen is None:
+            raise ValueError('The original question package for this answer is unavailable.')
+        cutoff = target['seq'] if target else 0
+        removed = {a['id'] for a in state['answers'] if a['seq'] >= cutoff}
+        for answer in state['answers']:
+            if answer['id'] in removed:
+                if answer['active']:
+                    answer.update(active=False, rewound_by=request.request_id)
+            elif answer.get('superseded_by') in removed:
+                answer['active'] = True
+                answer.pop('superseded_by', None)
+                answer.pop('superseded_at', None)
+        if state['phase'] != 'ready' or state['package']['id'] != chosen['id']:
+            state['round_number'] += 1
+        state['seq'] += 1
+        state['version'] += 1
+        state['epoch'] += 1
+        replay = copy.deepcopy(chosen)
+        replay.update(id=uid(), round=state['round_number'], created_at=now(), replayed_from=chosen['id'])
+        # New card versions reject late writes from another device's old view.
+        for q in replay['questions']:
+            q['version'] = digest([q['version'], state['epoch']])[:20]
+        restored = {q['id']:q for q in replay['questions']}
+        state['questions'] = [q for q in state['questions'] if q['id'] not in restored] + list(restored.values())
+        for prior in active_answers(state):
+            if prior['option_id'] == 'none_fit':
+                for q in state['questions']:
+                    if q.get('generated_at', 0) < prior['seq'] and q['topic'] == prior['topic'] and q['id'] != prior['question_id'] and not any(c['question_id'] == prior['question_id'] for c in q['requires']):
+                        q.update(disabled=True, disabled_by=prior['question_id'])
+        state['package'] = {k:v for k,v in replay.items() if k != 'questions'}
+        state.update(phase='ready', paused=False, error=None, review=None, review_requested=False,
+                     current=target['question_id'] if target else None, topic=target['topic'] if target else None,
+                     show_details=False, ready_for_review=False)
+        rounds.artifact(state, 'question_package', f'replay-{replay["id"]}-questions.json', json.dumps(replay, indent=2))
+        event = rounds.artifact(state, 'rewind', f'rewind-{uid()}.json',
+                                json.dumps({'before_answer_id':request.answer_id, 'cutoff_sequence':cutoff,
+                                            'replayed_package':chosen['id'], 'sequence':state['seq']}, indent=2))
+        state['requests'][request.request_id] = event['id']
         return state
 
     def undo(self, sid, request_id):
@@ -483,7 +661,11 @@ class Engine:
             target = next(j for j in latest['jobs'] if j['id'] == job['id'])
             target.update(usage)
             self.store.save(latest, [('generation_usage', 'Generation token usage updated.',
-                                     {'job_id': job['id'], **usage})])
+                                     {'job_id': job['id'], **billing_usage(usage)})])
+        def record_file(kind, message, details):
+            latest = self.store.get(sid)
+            self.store.save(latest, [(kind, message, {'job_id': job['id'], **details})])
+        file_token = current_file_reporter.set(record_file)
         usage_token = current_usage_reporter.set(record_usage)
         try:
             context = self.round_context(base, kind, hypothetical, topic) if base.get('workflow_version') == 3 and kind in ('prepare','expand','audit','assess') else self.context(base, hypothetical, topic)
@@ -507,7 +689,12 @@ class Engine:
                 if state.get('workflow_version') == 3 and kind in ('prepare', 'expand'):
                     node = digest(hypothetical) if hypothetical else 'root'
                     state['preparation']['nodes'][node] = conversation or context['_history'] + [text_message('assistant', output.model_dump_json())]
-                events.append(('job_completed', output.summary, {'job_id': job['id'], 'elapsed_seconds': target['elapsed_seconds'], **usage}))
+                    if kind == 'expand':
+                        parent = next(q for q in base['questions'] if q['id'] == hypothetical[-1]['question_id'])
+                        warmed = state['preparation'].setdefault('warmed_nodes', [])
+                        if parent['prefix_node'] not in warmed:
+                            warmed.append(parent['prefix_node'])
+                events.append(('job_completed', output.summary, {'job_id': job['id'], 'elapsed_seconds': target['elapsed_seconds'], **billing_usage(usage)}))
             self.store.save(state, events)
             trace.write('result.json', {'status': target['status'], 'events': events,
                                         'state_version': state['version'], 'watermark': state['watermark']})
@@ -529,6 +716,7 @@ class Engine:
                 state['error'] = message
             self.store.save(state, [('job_failed', message, {'job_id': job['id'], 'kind': kind, **debug_details})])
         finally:
+            current_file_reporter.reset(file_token)
             current_usage_reporter.reset(usage_token)
             current_trace.reset(trace_token)
 
@@ -680,7 +868,7 @@ class Engine:
             events += self.publish_package(state)
         return events
 
-    def preparation_branch(self, state):
+    def preparation_branch(self, state, reserved=(), warming=()):
         prep = state['preparation']
         if len(prep['question_ids']) >= min(prep['target'], prep['cap']):
             return None
@@ -689,39 +877,55 @@ class Engine:
         questions.sort(key=lambda q: (len(q['requires']), -q['priority'], q['topic']))
         actual = values(state)
         for q in questions:
+            if q.get('prefix_node', 'root') in warming and q.get('prefix_node', 'root') not in prep.get('warmed_nodes', []):
+                continue
             if len(q['requires']) >= prep['depth'] or q['id'] in actual:
                 continue
             if any(c['question_id'] in actual and actual[c['question_id']] != c['option_id'] for c in q['requires']):
                 continue
             for option in q['options']:
                 path = q['requires'] + [{'question_id':q['id'], 'option_id':option['id']}]
-                if digest(path) not in prep['expanded']:
+                if digest(path) not in prep['expanded'] and digest(path) not in reserved:
                     return path, q['topic']
         return None
 
     def schedule_round(self, state):
+        self.tasks = {k:t for k,t in self.tasks.items() if not t.done()}
         if self.stopping or state['paused'] or state['error']:
             return
         key = (state['id'], 'main')
         if key in self.tasks and not self.tasks[key].done():
             return
-        kind, path, topic = None, [], None
         if state['phase'] == 'assessing':
-            kind = 'assess'
-        elif state['phase'] == 'preparing':
-            prep = state['preparation']
-            if not prep['roots_done']:
-                kind = 'prepare'
-            elif not prep['audited']:
-                branch = self.preparation_branch(state)
-                if branch:
-                    path, topic = branch
-                    kind = 'expand'
-                else:
-                    kind = 'audit'
-        # No model requests in ready, waiting_planners, or complete phases.
-        if kind:
-            self.tasks[key] = asyncio.create_task(self.run_job(state['id'], kind, path, topic))
+            self.tasks[key] = asyncio.create_task(self.run_job(state['id'], 'assess'))
+            return
+        if state['phase'] != 'preparing':
+            return  # Opening or answering a ready session never schedules work.
+        prep = state['preparation']
+        if not prep['roots_done']:
+            self.tasks[key] = asyncio.create_task(self.run_job(state['id'], 'prepare'))
+            return
+        if prep['audited']:
+            return
+        active = [k for k,t in self.tasks.items() if k[0] == state['id'] and k[1] == 'expand' and not t.done()]
+        reserved = {k[2] for k in active}
+        warming = {k[3] for k in active}
+        while len(active) < self.prefetch_concurrency:
+            branch = self.preparation_branch(state, reserved, warming)
+            if not branch:
+                break
+            path, topic = branch
+            parent = next(q for q in state['questions'] if q['id'] == path[-1]['question_id'])['prefix_node']
+            branch_key = (state['id'], 'expand', digest(path), parent)
+            # One first child establishes the reusable parent prefix. Subsequent
+            # siblings may run together; actual provider cache hits are measured.
+            self.tasks[branch_key] = asyncio.create_task(self.run_job(state['id'], 'expand', path, topic))
+            active.append(branch_key)
+            reserved.add(branch_key[2])
+            warming.add(parent)
+        # All concurrent results must be merged before auditing/publishing.
+        if not active:
+            self.tasks[key] = asyncio.create_task(self.run_job(state['id'], 'audit'))
 
     def submit_round(self, state, submission=None):
         if submission:

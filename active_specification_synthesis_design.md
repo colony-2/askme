@@ -12,11 +12,11 @@ This implements [the concept note](active_specification_synthesis.md). It is not
 
 ## 2. Two experiences
 
-**Participant:** a topic, one short question at a time, concrete alternatives, a practical explanation when requested, progress, undo, and a final summary of their own choices. No document tabs, source excerpts, file names, editorial questions, internal review history, or document approval.
+**Participant:** a topic, one short question at a time, concrete alternatives, a practical explanation when requested, progress, a Finish session action, and a summary of their saved choices. No document tabs, source excerpts, file names, editorial questions, internal review history, or document approval.
 
 **Operator:** supplies source material, selects the model, inspects question quality, sees how answers support or challenge recommendations, reviews internal synthesis, and exports artifacts. Request/response traces and technical activity remain available here and in terminal logs.
 
-In the local prototype, `/` is the participant view and `/?setup=1` is operator setup. A prepared session can be opened as `/#SESSION_ID` without the setup parameter. These views are an interaction distinction, not authentication or multi-user access control.
+In the local prototype, `/` is the participant view and `/?setup=1` is operator setup. A prepared session can be opened as `/?session=SESSION_ID` (legacy `/#SESSION_ID` links remain valid) without the setup parameter. These views are an interaction distinction, not authentication or multi-user access control.
 
 ## 3. Derive decisions, not an editorial checklist
 
@@ -50,7 +50,7 @@ A stem asks one decision in at most two short sentences. Alternatives are short 
 
 Offer two or three neutral substantive choices. Do not mark the proposal's recommendation, preselect an answer, or phrase alternatives so one appears obviously virtuous. Avoid overlapping choices unless the question explicitly asks for a primary preference.
 
-Down always opens an immediate local rejection follow-up. Its reasons preserve distinct meanings:
+Down always means Other and opens a fixed local exception screen. The question stays unchanged and only the options change. The two selections form one answer; the model never generates this screen. Its reasons preserve distinct meanings:
 
 | Response | Meaning |
 | --- | --- |
@@ -67,7 +67,7 @@ A dissenting answer is useful evidence. Do not coach the participant back toward
 
 ## 5. Spatial interaction
 
-The answers occupy the positions their gestures and keys select:
+On desktop, answers occupy the positions their gestures and keys select:
 
 ```text
                     [ Up answer ]
@@ -77,9 +77,15 @@ The answers occupy the positions their gestures and keys select:
                    [ None fit / something else ]
 ```
 
-The question sits above this arrangement so it stays readable on a phone. Two options occupy left/right; a third adds up; down always opens rejection. No fourth substantive alternative is allowed. Buttons do not move while the participant considers the card. Tapping any answer is equivalent to dragging toward it or pressing the corresponding arrow key.
+Two substantive options occupy left/right; a third adds up; down always opens rejection. No fourth substantive alternative is allowed. Tapping any answer is equivalent to dragging toward it or pressing the corresponding arrow key.
 
-The rejection follow-up keeps the original question visible. Left selects “The question is framed wrong,” right “Let me type / another reason,” up “An option is missing,” and down “I don’t care.” The text form offers Not sure and Not applicable as well as the other reason categories. Typed responses are limited to 2,000 characters. A reason and any text commit together as one answer; opening or cancelling the follow-up commits nothing. Draft text survives reload in the same tab. The actual reason and words are passed to the model and shown among saved choices.
+Mobile reverses the physical placement: pull an edge answer inward toward the center. The top tile pulls down (Other), the left tile pulls right, the right tile pulls left, and the bottom tile pulls up. Gesture meanings remain the same as desktop, while the tiles sit at the origin of each inward pull. A selected tile follows the finger for the full drag distance, without stopping at the center or commitment threshold; competing tiles fade away. Committed tiles travel out of the viewport on release. Sufficient distance or a deliberate quick flick commits on release; short held, outward, diagonal, or cancelled pulls record nothing. Taps also select answers, and reduced-motion preferences skip release animation.
+
+The mobile interview occupies the visible viewport without page scrolling. There is no outer card frame or persistent gesture instruction. Answers form an inverted T directly beneath the question, with Other above the center answer and clear swipe space below. The question and answer tiles remain on screen; Back, Forward, and a Finish icon occupy the header; a menu opens progress, rewind, usage, activity, and saved sessions. Secondary views may scroll. The typing screen keeps a smaller version of the original question above a large text field and Send answer. Mobile Enter adds a newline; the layout follows the visual viewport when the keyboard opens.
+
+The exception screen keeps the original question as the heading, in the same position. Left selects “This doesn’t make sense,” right “Let me type,” up “An option is missing,” and down “Don’t care.” On mobile those tiles occupy the opposite edges, so “Let me type” sits left and pulls right. Desktop typing uses Enter to submit and Shift+Enter for a newline. These are local UI transitions, with no model request and no response recorded until the exception reason or text is complete.
+
+The primary interview action outside answer selection is **Finish session**. The saved-choices history additionally offers rewind links to any earlier answer or the start; replay uses saved questions, preserves later answers as inactive history, and cancels generation without requesting a new bank. Top Back and Forward buttons, along with browser history, navigate saved responses. Back shows the previously selected choice and exact typed text; typed answers return to the Other screen. Persisted interview checkpoints restore response identities and dependent choices without generation. Reselecting an unchanged answer preserves the future path; changing it discards that path while retaining audit history. Finishing during review retains the unchanged saved path. There are no pause, question-context, or separate save buttons. Finish submits the current round, saving any nonempty text draft first. An unfinished Other selection without a reason records no answer. Navigation and operator tools remain separate from the interview.
 
 Use a dedicated drag target, highlight the candidate selection, and commit only when the pointer is released beyond a deliberate threshold in an unambiguous direction. Short and diagonal drags cancel. Directional keys work from the drag target or answer controls; held-key repeat must not answer successive cards. Undo remains visible.
 
@@ -116,7 +122,7 @@ Cache reuse reduces repeated processing, not retransmission. Correctness and res
 
 ## 8. Feedback and composable outputs
 
-“Use my feedback” freezes an immutable response snapshot and releases the participant immediately. Assessment produces refinement addenda and one of three outcomes: enough clarity, another important question round, or waiting for planner input. Optional polish does not justify another required engagement.
+“Finish session” freezes an immutable response snapshot and releases the participant immediately. Assessment produces refinement addenda and one of three outcomes: enough clarity, another important question round, or waiting for planner input. Optional polish does not justify another required engagement.
 
 Keep original plans, question packages, exact responses, interpretations, open questions, and planner replies separate and linked. Output may be original documents plus several addenda; no consolidated plan or central decision ledger is required. Agent consumers receive generally accepted directions as revisable context, with explanations for later changes.
 
@@ -140,7 +146,7 @@ When new planner evidence undermines an earlier choice, revisit only the affecte
 
 ## 11. Implementation and validation
 
-Python/FastAPI, Pydantic, SQLite, and buildless HTML/CSS/JavaScript support rapid iteration. The scripted provider exercises the lifecycle without claiming semantic analysis. The real adapter uses Chat Completions JSON mode and validates model output. One generation job runs per session, with at most two across sessions.
+Python/FastAPI, Pydantic, SQLite, and buildless HTML/CSS/JavaScript support rapid iteration. The scripted provider exercises the lifecycle without claiming semantic analysis. The real adapter uses Chat Completions JSON mode and validates model output. Preparation uses bounded parallel exploration: one child establishes a cold parent prefix, then siblings share its saved history concurrently. Defaults are four expansion jobs per session and four provider requests globally. An audit barrier waits for all branches to finish; completed branches are never regenerated by a retry.
 
 Tests cover local routing without model calls, importance versus topic continuity, reversible indifference, planner waiting/replies, affected-answer reopening, immutable artifacts, restart checkpoints, recursive prefixes, usage accounting, dependency validation, and shutdown. Browser checks exercise spatial controls, touch/keyboard, typed draft recovery, handoff, planner context, and export.
 
@@ -159,3 +165,5 @@ The proposed workflow adapts useful mechanisms; these sources do not validate th
 | [Horvitz, mixed-initiative interfaces (1999)](https://www.erichorvitz.com/uiact.htm) | Let automation prepare possibilities while humans redirect, revise, and decide. |
 | [Solar-Lezama et al., combinatorial sketching (2006)](https://people.csail.mit.edu/asolar/papers/asplos06-final.pdf) | Treat corrective feedback as input to candidate revision. A person and an LLM are not formal verification oracles. |
 | [Pew Research Center, writing survey questions](https://www.pewresearch.org/writing-survey-questions/) | Use clear neutral wording and coherent topic order; evaluate priming and position effects rather than assuming grouping removes bias. |
+| [Use-gesture options](https://use-gesture.netlify.app/docs/options/) | Distance/velocity thresholds and elastic movement are useful interaction references. The prototype implements these patterns with native browser events; it does not install this library. |
+| [Pointer capture](https://developer.mozilla.org/en-US/docs/Web/API/Element/setPointerCapture) and [VisualViewport](https://developer.mozilla.org/en-US/docs/Web/API/VisualViewport) | Keep an active drag attached to its surface and size the typing view to the visible area as the phone keyboard opens. Physical-device testing remains necessary. |

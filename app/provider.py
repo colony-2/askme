@@ -1,6 +1,7 @@
-"""One real protocol (Chat Completions JSON mode) and a deterministic demo."""
+"""Chat Completions for text, Responses with native files, and a scripted demo."""
 import asyncio
 import json
+import hashlib
 import os
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import httpx
 from pydantic import ValidationError
 
 from .models import Generation
-from .diagnostics import current_trace, safe_endpoint, write_trace
+from .diagnostics import current_trace, safe_endpoint, write_trace, current_file_reporter
 from .usage import UsageRecorder
 from .prefixes import root_messages, request_messages, explicit_cache, text_message, stable_json
 
@@ -20,6 +21,72 @@ class ProviderError(Exception):
 
 
 class APIProvider:
+    def __init__(self, store=None):
+        self.store = store
+        self.upload_locks = {}
+
+    def file_event(self, kind, message, **details):
+        reporter = current_file_reporter.get()
+        if reporter:
+            reporter(kind, message, details)
+
+    async def file_id(self, client, base, key, attachment_id):
+        from .attachments import get_file
+        if self.store is None:
+            raise ProviderError('File inputs require the local attachment store.')
+        scope = hashlib.sha256((base + '\0' + key).encode()).hexdigest()
+        async with self.upload_locks.setdefault((scope, attachment_id), asyncio.Lock()):
+            row = self.store.db.execute('SELECT file_id FROM provider_files WHERE scope=? AND attachment_id=?',
+                                        (scope, attachment_id)).fetchone()
+            if row:
+                self.file_event('file_upload_reused', 'Reusing an uploaded source file.', attachment_id=attachment_id)
+                return row['file_id']
+            original = get_file(self.store, attachment_id)
+            self.file_event('file_upload_started', f'Uploading {original["name"]} to the model provider.',
+                            name=original['name'], size=original['size'])
+            try:
+                response = await client.post(base + '/files', headers={'Authorization': 'Bearer ' + key},
+                    data={'purpose': 'user_data'}, files={'file': (original['name'], original['data'], original['mime_type'])})
+            except httpx.HTTPError as exc:
+                raise ProviderError(f'Upload interrupted for {original["name"]}. Retry will reuse completed uploads.') from exc
+            try:
+                body = response.json()
+            except ValueError:
+                body = {}
+            write_trace('file-upload-' + attachment_id[:16] + '.json', name=original['name'], size=original['size'],
+                        http_status=response.status_code, file_id=body.get('id') if isinstance(body, dict) else None)
+            if response.status_code not in (200, 201) or not isinstance(body, dict) or not isinstance(body.get('id'), str):
+                raise ProviderError(f'Could not upload {original["name"]} (HTTP {response.status_code}). ' + self.error_message(body, key))
+            with self.store.db:
+                self.store.db.execute('INSERT OR REPLACE INTO provider_files VALUES (?,?,?)', (scope, attachment_id, body['id']))
+            self.file_event('file_upload_completed', f'{original["name"]} uploaded; future requests will reuse it.', name=original['name'])
+            return body['id']
+
+    @staticmethod
+    def error_message(body, key):
+        error = body.get('error') if isinstance(body, dict) else None
+        message = error.get('message') if isinstance(error, dict) else None
+        return (message.replace(key, '[REDACTED]')[:800] if isinstance(message, str) else
+                'Check that this provider and model support the requested file type and endpoint.')
+
+    async def response_messages(self, messages, client, base, key, cache):
+        from .attachments import get_file
+        result = request_messages(messages, cache)
+        for message in result:
+            if message['role'] == 'system':
+                message['role'] = 'developer'
+            if isinstance(message['content'], str):
+                continue
+            for i, block in enumerate(message['content']):
+                if block['type'] == 'text':
+                    block['type'] = 'input_text'
+                elif block['type'] == 'attachment':
+                    file_id = await self.file_id(client, base, key, block['attachment_id'])
+                    original = get_file(self.store, block['attachment_id'])
+                    image = original['mime_type'] in ('image/png', 'image/jpeg', 'image/webp', 'image/gif')
+                    message['content'][i] = {'type': 'input_image' if image else 'input_file', 'file_id': file_id}
+        return result
+
     async def generate(self, kind, context):
         key = os.getenv('LLM_API_KEY', '')
         model = os.getenv('LLM_MODEL', '')
@@ -29,6 +96,8 @@ class APIProvider:
         messages = context.get('_history') or (root_messages(context) + [text_message('user', kind.upper())])
         messages = list(messages)
         cache = explicit_cache(model, base)
+        responses = any(isinstance(m['content'], list) and any(b.get('type') == 'attachment' for b in m['content']) for m in messages)
+        endpoint = base + ('/responses' if responses else '/chat/completions')
         accounting = UsageRecorder(model)
         async with httpx.AsyncClient(timeout=float(os.getenv('LLM_TIMEOUT', '120'))) as client:
             # One bounded repair attempt. No raw provider body or credentials in errors.
@@ -36,13 +105,16 @@ class APIProvider:
                 content = None
                 payload = {'model': model, 'messages': request_messages(messages, cache),
                            'response_format': {'type': 'json_object'}}
+                if responses:
+                    payload = {'model': model, 'input': await self.response_messages(messages, client, base, key, cache),
+                               'text': {'format': {'type': 'json_object'}}, 'store': False}
                 if cache:
                     payload['prompt_cache_options'] = {'mode': 'explicit', 'ttl': '30m'}
-                write_trace(f'request-{attempt + 1:02}.json', endpoint=safe_endpoint(base + '/chat/completions'),
+                write_trace(f'request-{attempt + 1:02}.json', endpoint=safe_endpoint(endpoint),
                             attempt=attempt + 1, body=payload)
                 accounting.start()
                 try:
-                    response = await client.post(base + '/chat/completions', headers={
+                    response = await client.post(endpoint, headers={
                         'Authorization': 'Bearer ' + key,
                     }, json=payload)
                 except httpx.TimeoutException as exc:
@@ -63,9 +135,25 @@ class APIProvider:
                     body = None
                 accounting.received(body, response.status_code)
                 if response.status_code != 200:
-                    raise ProviderError(f'Model endpoint returned HTTP {response.status_code}. Check model, credentials, quota, or endpoint compatibility.')
+                    error = body.get('error') if isinstance(body, dict) else None
+                    if responses and isinstance(error, dict) and error.get('code') in ('file_not_found', 'file_expired'):
+                        scope = hashlib.sha256((base + '\0' + key).encode()).hexdigest()
+                        ids = {block['attachment_id'] for message in messages if isinstance(message['content'], list)
+                               for block in message['content'] if block.get('type') == 'attachment'}
+                        with self.store.db:
+                            self.store.db.executemany('DELETE FROM provider_files WHERE scope=? AND attachment_id=?',
+                                                      [(scope, ident) for ident in ids])
+                        raise ProviderError('The provider no longer has an attached file. Retry to upload the saved originals again.')
+                    raise ProviderError(f'Model endpoint returned HTTP {response.status_code}. ' + self.error_message(body, key))
                 try:
-                    content = body['choices'][0]['message']['content']
+                    if responses:
+                        if body.get('status') != 'completed':
+                            accounting.mark('incomplete')
+                            raise ProviderError('The model response was incomplete. Retry or check model output limits.')
+                        content = ''.join(part['text'] for item in body.get('output', []) if item.get('type') == 'message'
+                                          for part in item.get('content', []) if part.get('type') == 'output_text')
+                    else:
+                        content = body['choices'][0]['message']['content']
                     output = Generation.model_validate_json(content)
                     accounting.mark('complete')
                     return output, accounting.snapshot() | {'_conversation': messages + [text_message('assistant', content)]}

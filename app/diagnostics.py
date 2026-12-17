@@ -10,6 +10,7 @@ from urllib.parse import urlsplit, urlunsplit
 from .store import now
 
 current_trace = contextvars.ContextVar('generation_trace', default=None)
+current_file_reporter = contextvars.ContextVar('file_reporter', default=None)
 log = logging.getLogger('synthesis')
 
 

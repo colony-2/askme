@@ -1,16 +1,18 @@
 # @askme/practice-board
 
-A controlled React 18 practice board. Import the component and its scoped CSS separately:
+A controlled React 18 interview board with the same layout and controls as the standalone interview. Import the component and its scoped CSS separately.
 
 ```tsx
 import { PracticeBoard, type PracticeBoardProps } from '@askme/practice-board';
 import '@askme/practice-board/style.css';
 ```
 
-The `choices` tuple is left, right, then optional up. Each choice has a stable, unique `id` within the question and a `label`. The optional `lowerAction` has its own `id`, `label`, and `onActivate`; it never calls `onSelect`.
+The `choices` tuple is left, right, then optional up. Each choice has a stable `id` and a `label`. Down opens Other and keeps the question in view. Choosing a reason or confirming text emits one `onSelect` call for the original question, with `optionId: 'none_fit'`, its `rejectionReason`, and any `responseText`. Opening Other or opening the text editor emits no selection. Supply a custom `lowerAction` to handle Down yourself, or pass `null` to omit it.
 
-Set `questionId` to the logical question and change `presentationKey` whenever you replace or revisit a showing. Keep the key stable when echoing or clearing a draft via `selectedOptionId`. The board reports the current question ID, presentation key, clicked option or action ID, and input method (`tap`, `swipe`, or `keyboard`). Treat these as intents and check they match the current showing. The host owns draft state, navigation, any lower-action workflow, and submission.
+Set `questionId` to the logical question and change `presentationKey` whenever you replace or revisit a showing. Pass the saved `selectedOptionId`, `previousRejectionReason`, and `previousResponse` when reviewing an answer. The board reports the question ID, presentation key, selected option or action, and input method (`tap`, `swipe`, or `keyboard`). Check those identifiers before accepting a save. Set `disabled` while saving or navigating.
 
-The board responds to the width of its container. It only handles unmodified directional arrows from its focused handle and buttons for directions that are available. `disabled` prevents interaction, including a pending drag.
+Provide `navigation` with `canBack`, `canForward`, `onBack`, and `onForward` to display the shared history controls. Supply `onFinish` for Finish, and `title` and `onMenu` for the mobile status and menu. The host stores answers and connects browser history to its current question. To put Other in browser history, supply `stage` and `onStageChange`. The [integration host](../../tests/integration/practice-board-host/app.tsx) shows how to wire these controls.
 
-To build from the Ask source checkout, run `npm ci --ignore-scripts` and `npm run build` in this directory. The build copies the exact DOM controller and stylesheet served by the standalone demo. The packed export needs neither the checkout nor a session server at runtime.
+Desktop uses a center drag handle, directional buttons and arrow keys, a Back and Forward control above the card, and Finish below it. On screens up to 800 px, use inward edge pulls or taps, with Back, Forward, and the Finish checkmark above the question. **OK** saves typed text on both layouts. Enter also saves on desktop and inserts a newline on mobile. Modified arrows work from a focused board control or from the page body when one board is present.
+
+To build from the Ask source checkout, run `npm ci --ignore-scripts` and `npm run build` in this directory. The build packages the same renderer, gesture handling, and scoped stylesheet served by the standalone interview.

@@ -193,7 +193,7 @@ def pack_board(scratch, evidence):
                 for tool in ['react', 'react-dom', 'typescript', 'vite']}
     assert versions == {'react': '18.3.1', 'react-dom': '18.3.1', 'typescript': '5.8.3', 'vite': '5.4.21'}
     [css] = (clean_host / 'dist/assets').glob('*.css')
-    assert '.ask-practice-board__grid' in css.read_text()
+    assert '.decision-board' in css.read_text()
     receipt = dict(package=name, version=version, sha256=hashlib.sha256(tarball.read_bytes()).hexdigest(),
                    relative_spec=relative_spec, lock_entry=entry, files=contents, host_versions=versions)
     write_json(evidence / 'board-pack-check.json', receipt)

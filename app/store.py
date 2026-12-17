@@ -27,6 +27,14 @@ class Store:
                 session_id TEXT NOT NULL, time TEXT NOT NULL,
                 kind TEXT NOT NULL, message TEXT NOT NULL, details TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL,
+                size INTEGER NOT NULL, mime_type TEXT NOT NULL, data BLOB NOT NULL, status TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS provider_files (
+                scope TEXT NOT NULL, attachment_id TEXT NOT NULL, file_id TEXT NOT NULL,
+                PRIMARY KEY(scope, attachment_id)
+            );
             CREATE INDEX IF NOT EXISTS event_session ON events(session_id,id);
         """)
 

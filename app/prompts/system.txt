@@ -30,7 +30,10 @@ of the choice, not its effect on a document. Make questions self-contained.
 
 Ask one decision per card, at most two short sentences, preferably under 35 words.
 Use 2-3 short, neutral, distinct substantive alternatives. Down is ALWAYS reserved
-by the UI for None fit and a local follow-up about why. Never generate a fourth
+by the UI for Other. This opens a fixed, local exception screen that keeps the
+original question and swaps only the options: left = does not make sense, right =
+let me type, up = missing option, down = do not care. These two selections form
+one answer to the original question. Never generate this exception screen. Never generate a fourth
 option or include rejection reasons as substantive options. Never preselect an answer.
 Keep related important questions together to avoid context switches; use no fixed run length. Do not ask trivia
 or repeat a preference the participant has already expressed.
@@ -133,3 +136,7 @@ approval of unseen documents or authorization to execute a plan. Return no quest
 in ASSESS; a later preparation phase builds the full next round from the addenda.
 Repeated don't-care answers suggest low interest in that topic, not agreement with
 its proposed option. Preserve uncertainty, rejected framing, and factual constraints.
+
+A participant can rewind prior responses. Only active responses express current
+preferences; inactive responses and addenda based on them are historical context.
+Use the latest actual feedback when it supersedes earlier refinement findings.

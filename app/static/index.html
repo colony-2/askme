@@ -11,63 +11,68 @@
 </head>
 <body>
   <header class="site-header">
-    <button class="brand" id="home-button" aria-label="Refine home"><span class="brand-mark" aria-hidden="true">✳</span> refine<span class="brand-period">.</span></button>
+    <div class="brand" aria-label="Refine"><span class="brand-mark" aria-hidden="true">✳</span> refine<span class="brand-period">.</span></div>
     <span class="header-note">One decision at a time.</span>
-    <button id="new-button" class="quiet" hidden>New session</button>
+    <a id="sessions-link" href="/">Sessions</a><span id="mobile-finish-slot"></span>
   </header>
   <main>
-    <section id="home" class="home">
+    <p id="route-status" class="route-status" role="status">Loading saved sessions…</p>
+    <section id="home" class="home" hidden>
       <div class="intro">
         <span class="eyebrow">WHAT MATTERS TO YOU</span>
         <h1>Your choices.<br>A plan that fits.</h1>
         <p>Consider a few everyday situations. Choose what you would want to happen, and help us find the right approach.</p>
-        <div class="how"><span><b>01</b> Consider a situation</span><span><b>02</b> Choose what fits</span><span><b>03</b> Check your preferences</span></div>
+        <div class="how"><span><b>01</b> Consider a situation</span><span><b>02</b> Choose what fits</span><span><b>03</b> Finish when ready</span></div>
       </div>
+      <details id="new-session-panel"><summary>Create a new session</summary><p class="field-hint">Creates a separate review and prepares new questions. To reuse saved questions and answers, open an existing session above.</p>
       <form id="start-form" class="start-panel">
         <div class="panel-heading"><span class="mini-mark">✳</span><h2>Let’s find what fits</h2></div>
-        <div class="participant-only"><h3 id="participant-topic">Archiving unused cells</h3><p class="field-hint">No preparation needed. Just choose what would work best for you.</p></div><div class="operator-only"><label for="title">Interview topic</label>
+        <label for="title">Interview topic</label>
         <input id="title" value="Archiving unused cells" maxlength="120" required>
         <label for="documents" class="upload-label">Proposal documents <span>Optional</span></label>
-        <button type="button" class="upload-zone" id="upload-button"><span class="upload-icon" aria-hidden="true">＋</span><strong id="upload-title">Choose Markdown files</strong><small id="upload-hint">Or use the included cell-archiving proposal</small></button>
-        <input id="documents" type="file" accept=".md,text/markdown" multiple class="file-input" tabindex="-1">
-        <label for="provider">Review engine</label>
+        <button type="button" class="upload-zone" id="upload-button"><span class="upload-icon" aria-hidden="true">＋</span><strong id="upload-title">Drop files here, or choose files</strong><small id="upload-hint">Use your proposal documents, or leave empty to try the included example</small></button>
+        <input id="documents" type="file" multiple class="file-input" tabindex="-1">
+        <p id="upload-error" class="upload-error" role="alert" hidden></p>
+        <ul id="selected-documents" aria-label="Selected documents"></ul>
+        <p class="field-hint" id="upload-mode-note"></p>
+        <div class="operator-only"><label for="provider">Review engine</label>
         <select id="provider"><option value="demo">Demo · no API key needed</option><option value="api">LLM · your configured model</option></select>
         <p class="field-hint" id="provider-hint">Scripted questions let you try the full flow. Real proposal analysis uses your API key.</p>
-        </div><button type="submit" class="primary" id="start-button">Start choosing</button>
+        </div><button type="submit" class="primary" id="start-button">Create new session</button>
         <p class="local-note participant-only">You can change your mind or take a break at any time.</p><p class="local-note operator-only">Operator setup. Source documents stay behind the participant experience.</p>
-      </form>
-      <section id="recent" class="recent" hidden><h2>Pick up where you left off</h2><div id="recent-list"></div></section>
+      </form></details>
+      <section id="recent" class="recent" hidden><h2>Saved sessions</h2><p>Open a session to reuse its prepared questions and saved answers.</p><div id="recent-list"></div></section>
     </section>
 
     <section id="workspace" class="workspace" hidden>
-      <div class="session-heading"><div><div class="eyebrow" id="mode-label">YOUR PREFERENCES</div><h1 id="session-title"></h1></div><button id="pause-button" class="secondary">Pause</button></div>
+      <div class="session-heading"><div><div class="eyebrow" id="mode-label">YOUR PREFERENCES</div><h1 id="session-title"></h1></div></div>
       <div class="workspace-grid">
         <aside class="overview">
           <div class="overview-label">YOUR CHOICES</div>
           <div class="answered-number"><span id="answered-count">0</span><small>decisions recorded</small></div>
           <div id="topic-list" class="topic-list"></div>
-          <p class="overview-note">Each choice helps us understand what you want. Skip uncertainty, and change your mind whenever you need to.</p>
-          <button class="secondary full" id="review-button">Use my feedback</button>
+          <p class="overview-note">Each choice helps us understand what you want. Choose Other when the available answers don’t fit.</p>
           <a class="text-link operator-only" id="export-side" href="#">Export artifact bundle</a>
         </aside>
         <div class="main-column">
-          <nav class="view-tabs" aria-label="Review views"><button data-tab="questions" aria-selected="true">Questions</button><button class="operator-only" data-tab="documents" aria-selected="false">Documents <span id="edit-count"></span></button><button data-tab="activity" aria-selected="false">Activity</button><button data-tab="usage" aria-selected="false">Usage</button></nav>
+          <nav class="view-tabs" aria-label="Review views"><a href="#questions" data-tab="questions" aria-selected="true">Questions</a><a href="#documents" class="operator-only" data-tab="documents" aria-selected="false">Documents <span id="edit-count"></span></a><a href="#activity" data-tab="activity" aria-selected="false">Activity</a><a href="#usage" data-tab="usage" aria-selected="false">Usage</a></nav>
           <section id="questions-view">
-            <div id="error-panel" class="error-panel" role="alert" hidden><p id="error-text"></p><button class="secondary" id="retry-button">Retry generation</button></div>
-            <div id="coverage-panel" class="coverage-panel" hidden><strong id="coverage-message"></strong><details><summary>How well defined is this?</summary><div id="coverage-detail"></div><details><summary>My saved choices</summary><div id="saved-answers"></div></details></details></div><div id="question-host"></div>
-            <div class="flow-footer"><button id="undo-button" class="quiet">Undo last answer</button><button id="review-mobile" class="quiet">Use my feedback</button></div><p class="handoff-note">Come back only if important questions remain.</p>
+            <div id="error-panel" class="error-panel" role="alert" hidden><p id="error-text"></p><button class="secondary operator-only" id="retry-button">Retry generation</button></div>
+            <div id="coverage-panel" class="coverage-panel" hidden><strong id="coverage-message"></strong><details><summary>How well defined is this?</summary><div id="coverage-detail"></div></details></div><details id="history-panel" hidden><summary>Saved choices and rewind</summary><p><a href="#" data-rewind="">Rewind to the start</a></p><div id="saved-answers"></div></details><div id="question-host"></div>
+            <div class="flow-footer"></div><p class="handoff-note">Come back only if important questions remain.</p>
             <div class="status-line"><span class="status-indicator" id="status-indicator"></span><span id="status-text" role="status" aria-live="polite">Preparing questions</span></div>
             <div class="queue-note" id="queue-note"></div>
           </section>
+          <section id="history-view" hidden><h2>Progress and saved choices</h2><div id="mobile-history-content"></div></section>
           <section class="operator-only" id="documents-view" hidden><div class="section-intro"><h2>Context and refinement artifacts</h2><p>Original sources, feedback, addenda, and planner exchanges remain separate and traceable.</p></div><div id="document-list"></div><h2>Refinement artifacts</h2><a id="export-artifacts" class="secondary" href="#">Export artifact bundle</a><div id="artifact-list"></div><h2>Planner handoff</h2><form id="planner-form"><div id="planner-list"></div><label for="planner-message">Planner reply / follow-on context</label><textarea id="planner-message" rows="5" maxlength="20000"></textarea><label for="planner-files">Follow-on Markdown documents</label><input id="planner-files" type="file" accept=".md,text/markdown" multiple><p class="field-hint">Prior agreements are retained as revisable context. Explain what changed and select the questions this reply addresses.</p><button id="planner-submit" class="primary">Add context and prepare next round</button></form></section>
-          <section id="usage-view" hidden><div class="section-intro"><h2>Generation usage</h2><p>Token usage for this session. Each cycle is one generation job, including any repair request.</p></div><p id="usage-summary"></p><div id="usage-totals" class="usage-totals" aria-label="Session token totals"></div><p class="usage-help">Cached input is included in input. Counts include failed and discarded work when reported. <strong>—</strong> means not reported; <strong>≥</strong> marks a partial total. Earlier cycles may lack cached-token counts.</p><div id="usage-list"></div></section>
+          <section id="usage-view" hidden><div class="section-intro"><h2>Generation usage</h2><p>Token usage for this session. Each cycle is one generation job, including any repair request.</p></div><p id="usage-summary"></p><div id="usage-totals" class="usage-totals" aria-label="Session token totals"></div><p class="usage-help">Input excludes cached tokens. Uncached input, cached input, and output are separate billing categories. Counts include failed and discarded work when reported. <strong>—</strong> means not reported; <strong>≥</strong> marks a partial total. Earlier cycles may lack cached-token counts.</p><div id="usage-list"></div></section>
           <section id="activity-view" hidden><div class="section-intro"><h2>Your progress</h2><p>See your choices being saved and related questions being prepared.</p><span class="pill operator-only" id="call-count"></span></div><ol id="activity-list" class="activity-list"></ol></section>
         </div>
       </div>
     </section>
   </main>
+  <dialog id="mobile-menu" aria-labelledby="mobile-menu-title"><div class="dialog-header"><h2 id="mobile-menu-title">Your session</h2><button id="close-mobile-menu" class="icon-button" aria-label="Close menu">×</button></div><p id="mobile-session-name"></p><nav aria-label="Session menu"><a href="#questions" data-mobile-view="questions">Back to questions</a><a href="#history" data-mobile-view="history">Progress, saved choices &amp; rewind</a><a href="#usage" data-mobile-view="usage">Token usage</a><a href="#activity" data-mobile-view="activity">Activity</a><a class="operator-only" href="#documents" data-mobile-view="documents">Context &amp; planner replies</a><a id="mobile-sessions-link" href="/">All sessions</a></nav><p id="mobile-session-status" role="status"></p></dialog>
   <div id="toast" role="status" aria-live="polite" hidden></div>
   <dialog id="review-dialog"><div class="dialog-header"><div><span class="eyebrow">CHECK YOUR PREFERENCES</span><h2>Does this sound right?</h2></div><button class="icon-button" id="close-review" aria-label="Close review">×</button></div><div id="review-content"></div><div class="dialog-actions"><button class="secondary" id="continue-button">Keep choosing</button><a id="export-review" class="secondary operator-only" href="#">Export documents</a></div><form id="accept-form"><div class="operator-only"><label for="reviewer">Participant name (optional)</label><input id="reviewer" value="Participant" maxlength="120"></div><p class="field-hint">Confirm that these choices reflect what you want. Unanswered questions stay open, and you can keep refining later.</p><button class="primary" id="accept-button">These reflect my preferences</button></form></dialog>
-  <dialog id="source-dialog"><div class="dialog-header"><h2>Question context</h2><button class="icon-button" id="close-source" aria-label="Close context">×</button></div><div id="source-content"></div></dialog>
 </body>
 </html>
