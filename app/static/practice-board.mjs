@@ -27,6 +27,14 @@ export function handlePracticeArrow(presentation, event) {
   if (activatePracticeDirection(presentation, direction, 'keyboard')) event.preventDefault();
 }
 
+function isVisibleKeyboardControl(control, view) {
+  if (!control.getClientRects().length || view.getComputedStyle(control).visibility !== 'visible') return false;
+  for (let element = control; element; element = element.parentElement ?? element.getRootNode().host) {
+    if (view.getComputedStyle(element).opacity === '0') return false;
+  }
+  return true;
+}
+
 export const exceptionChoices = [
   {id:'wrong_framing', label:'This doesn’t make sense'},
   {id:'type_response', label:'Let me type'},
@@ -324,13 +332,20 @@ export function mountPracticeBoard(root, { standalone = false, active = () => tr
     }
   }
 
-  document.addEventListener('keydown', event => {
+  const keyboardScope = standalone ? document : root;
+  keyboardScope.addEventListener('keydown', event => {
     if (!props || !(event.target instanceof view.Element) || stage() === 'text' || gesture?.busy ||
-        !active() || event.isComposing || document.querySelector('dialog[open]') ||
+        !active() || event.isComposing || (standalone && document.querySelector('dialog[open]')) ||
         event.target.closest('input,textarea,select,[contenteditable=true]') ||
         (event.target.closest('button') && !card.contains(event.target))) return;
-    const bodyFocus = event.target === document.body && document.querySelectorAll('.practice-board:has(.question-card)').length === 1;
-    if (standalone || root.contains(event.target) || bodyFocus) handlePracticeArrow(presentation(), event);
+    if (!standalone) {
+      const control = event.target;
+      if (!arrowKeys.includes(event.key) || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+          control !== root.getRootNode().activeElement || !card.contains(control) ||
+          (!buttons.includes(control) && control !== part('swipe-zone')) || control.disabled ||
+          !isVisibleKeyboardControl(control, view)) return;
+    }
+    handlePracticeArrow(presentation(), event);
   }, {signal: signal.signal});
 
   if (!standalone) {

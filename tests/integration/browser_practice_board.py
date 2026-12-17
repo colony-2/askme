@@ -216,12 +216,15 @@ def layouts(browser, host, demo, evidence):
     print('Shared desktop and mobile geometry, drag feedback, and narrow wrapping passed.', flush=True)
 
 
-def key(page, key_name, **modifiers):
-    return page.evaluate('''init => !document.activeElement.dispatchEvent(
-      new KeyboardEvent('keydown', {...init, bubbles:true, cancelable:true}))''', {'key': key_name, **modifiers})
+def key(page, key_name, control=None, **modifiers):
+    init = {'key': key_name, **modifiers}
+    event = "new KeyboardEvent('keydown', {...init, bubbles: true, cancelable: true})"
+    if control is not None:
+        return control.evaluate(f'(element, init) => !element.dispatchEvent({event})', init)
+    return page.evaluate(f'init => !document.activeElement.dispatchEvent({event})', init)
 
 
-def interaction(browser, host, mobile):
+def interaction(browser, host, evidence, mobile):
     page = browser.new_page(viewport={'width': 390 if mobile else 1000, 'height': 900},
                             is_mobile=mobile, has_touch=mobile)
     requests, errors = [], []
@@ -265,34 +268,57 @@ def interaction(browser, host, mobile):
         clear(board, mobile)
         check_activation(before, direction, 'swipe')
 
+    def ignore_arrow(key_name='ArrowRight', **kwargs):
+        before = events(page)
+        assert not key(page, key_name, **kwargs), (key_name, kwargs, 'ignored arrow was canceled')
+        assert events(page) == before, (key_name, kwargs, 'ignored arrow emitted an intent')
+
+    page.evaluate('document.activeElement.blur()')
+    assert page.evaluate('document.activeElement === document.body')
+    ignore_arrow()
+    ignore_arrow(shiftKey=True)
+    outside = page.locator('#outside')
+    title.evaluate('element => element.tabIndex = -1')
+    for control in (outside, page.get_by_role('textbox', name='Host input'), title):
+        control.focus()
+        expect(control).to_be_focused()
+        ignore_arrow()
+    assert outside.evaluate("element => getComputedStyle(element).display !== 'flex'")
+    ignore_arrow(control=target(board, 'left'))
+
     target(board, 'left').focus()
+    for modifier in ('shiftKey', 'altKey', 'ctrlKey', 'metaKey', 'repeat', 'isComposing'):
+        ignore_arrow(**{modifier: True})
     for direction in DIRECTIONS:
         before = len(events(page))
-        page.keyboard.press('Arrow' + direction.title())
+        assert key(page, 'Arrow' + direction.title()), f'{direction} was not canceled'
         check_activation(before, direction, 'keyboard')
+    outside.focus()
+    page.keyboard.press('Tab')
+    expect(target(board, 'up')).to_be_focused()
+    if mobile:
+        ignore_arrow(control=handle)
+    else:
+        handle.focus()
+        expect(handle).to_be_focused()
+    before = len(events(page))
+    assert key(page, 'ArrowLeft')
+    check_activation(before, 'left', 'keyboard')
+    board.screenshot(path=evidence / f'embed-focused-arrow-{"mobile-answer" if mobile else "desktop-handle"}.png')
     for button_key in ('Enter', 'Space'):
         before = len(events(page))
         target(board, 'up').press(button_key)
         check_activation(before, 'up', 'keyboard')
 
     before = len(events(page))
-    page.evaluate('document.activeElement.blur()')
-    assert page.evaluate('document.activeElement === document.body')
-    page.keyboard.press('Shift+ArrowLeft')
-    check_activation(before, 'left', 'keyboard')
-    before = len(events(page))
-    page.keyboard.press('Alt+ArrowRight')
-    check_activation(before, 'right', 'keyboard')
-    before = len(events(page))
-    page.locator('#outside').focus()
-    assert not key(page, 'ArrowLeft')
-    assert page.locator('#outside').evaluate("element => getComputedStyle(element).display !== 'flex'")
     target(board, 'left').focus()
-    assert not key(page, 'ArrowLeft', repeat=True)
     choices = page.evaluate('fixture.initial.choices')
     patch(page, choices=choices[:2], action=None)
     expect(target(board, 'up')).to_have_count(0)
-    assert not key(page, 'ArrowUp') and not key(page, 'ArrowDown')
+    expect(target(board, 'down')).to_have_count(0)
+    expect(target(board, 'left')).to_be_focused()
+    ignore_arrow('ArrowUp')
+    ignore_arrow('ArrowDown')
     for delta in ((0, 20), (70, 70), (0, -100)):
         drag = start()
         drag.move(delta)
@@ -338,9 +364,14 @@ def interaction(browser, host, mobile):
         clear(board, mobile)
         assert len(events(page)) == before, replacement
 
+    focus = target(board, 'left') if mobile else handle
+    focus.focus()
+    expect(focus).to_be_focused()
     patch(page, disabled=True)
     expect(target(board, 'left')).to_be_disabled()
-    assert not key(page, 'ArrowLeft')
+    if not mobile:
+        expect(handle).to_be_focused()
+    ignore_arrow(control=focus)
     patch(page, disabled=False)
     target(board, 'left').focus()
     for selected in ('keep', None, 'missing', 'stop'):
@@ -357,13 +388,77 @@ def interaction(browser, host, mobile):
     expect(board.locator('[aria-pressed=true]')).to_have_attribute('data-option', 'keep')
     assert len(events(page)) == before
     target(other, 'right').focus()
-    page.keyboard.press('ArrowLeft')
+    assert key(page, 'ArrowLeft'), 'second board did not cancel the handled key'
     assert events(page)[before:] == [dict(kind='select', questionId='q2', presentationKey='second1', optionId='keep', method='keyboard')]
+    ignore_arrow(shiftKey=True)
     assert not requests and not errors and page.url == original_url, (requests, errors, page.url)
     assert page.evaluate('fixture.formSubmissions === 0 && fixture.observedWrites === 0 && !localStorage.length && !sessionStorage.length')
     assert board.locator('a, form, input, [type=submit]').count() == 0
     page.close()
-    print(f'{"Mobile" if mobile else "Desktop"} input, cancellation, controlled state, and host isolation passed.', flush=True)
+    print(f'{"Mobile" if mobile else "Desktop"}: focused choice and lower-action arrows emitted and canceled; '
+          'modified, off-control, disabled, and unavailable arrows did neither. '
+          'Tab/Enter/Space, gestures, and board isolation passed.', flush=True)
+
+
+def keyboard_visibility(browser, host, evidence, mobile):
+    profile = 'mobile' if mobile else 'desktop'
+    page = browser.new_page(viewport={'width': 390 if mobile else 1000, 'height': 900},
+                            is_mobile=mobile, has_touch=mobile)
+    try:
+        page.goto(host)
+        board = page.locator('#primary').locator(BOARD)
+        left, handle = target(board, 'left'), board.locator(HANDLE)
+        expect(left).to_be_visible()
+        observed, expected = {}, {}
+        handled = dict(canceled=True, intents=[dict(kind='select', questionId='q1', presentationKey='show1',
+                                                   method='keyboard', optionId='stop')])
+        ignored = dict(canceled=False, intents=[])
+
+        def check(case, control, result):
+            control.focus()
+            expect(control).to_be_focused()
+            before = len(events(page))
+            canceled = key(page, 'ArrowRight')
+            observed[case] = dict(canceled=canceled, intents=events(page)[before:])
+            expected[case] = result
+
+        page.evaluate('''() => {
+          const dialog = document.createElement('dialog');
+          dialog.id = 'unrelated-dialog';
+          dialog.textContent = 'Host notice';
+          document.body.append(dialog);
+          dialog.show();
+        }''')
+        expect(page.locator('#unrelated-dialog[open]:not(:modal)')).to_be_visible()
+        check('unrelated nonmodal dialog', left, handled)
+        page.locator('#unrelated-dialog').evaluate('dialog => dialog.remove()')
+
+        if not mobile:
+            handle.evaluate('el => el.style.opacity = "0"')
+            expect(handle).to_have_css('opacity', '0')
+            check('transparent handle', handle, ignored)
+            handle.evaluate('el => el.style.removeProperty("opacity")')
+            board.evaluate('el => el.style.opacity = "0"')
+            check('handle with transparent ancestor', handle, ignored)
+            board.evaluate('el => el.style.removeProperty("opacity")')
+
+        page.locator('#primary').evaluate('''primary => {
+          const dialog = document.createElement('dialog');
+          dialog.id = 'board-dialog';
+          dialog.setAttribute('aria-label', 'Interview');
+          dialog.style.cssText = 'width: min(820px, 100%); max-width: 100%; box-sizing: border-box; padding: 8px';
+          primary.before(dialog);
+          dialog.append(primary);
+          dialog.showModal();
+        }''')
+        expect(page.locator(f'#board-dialog:modal {BOARD}')).to_be_visible()
+        page.keyboard.press('Tab')
+        check('board inside modal', left if mobile else handle, handled)
+        print(f'{profile} keyboard visibility: {json.dumps(observed)}', flush=True)
+        assert observed == expected, (profile, observed, expected)
+        page.screenshot(path=evidence / f'embed-modal-focused-arrow-{profile}.png')
+    finally:
+        page.close()
 
 
 def embedded_navigation(browser, host, mobile):
@@ -389,14 +484,21 @@ def embedded_navigation(browser, host, mobile):
         expect(page.get_by_role('dialog', name='Session menu')).to_be_visible()
         assert not key(page, 'ArrowLeft')
         page.get_by_role('button', name='Back to questions').click()
-        page.evaluate('document.activeElement.blur()')
     else:
         expect(menu).to_have_count(0)
 
+    finish.focus()
+    expect(finish).to_be_focused()
+    assert not key(page, 'ArrowDown') and not events(page)
+    target(board, 'left').focus()
     page.keyboard.press('ArrowDown')
     expect(target(board, 'down')).to_contain_text('Don’t care')
     expect(title).to_have_text(opening)
     assert not events(page)
+    back.focus()
+    expect(back).to_be_focused()
+    assert not key(page, 'ArrowRight') and not events(page)
+    target(board, 'right').focus()
     page.keyboard.press('ArrowRight')
     field = board.locator('[data-part=response-text]')
     send = board.get_by_role('button', name='OK', exact=True)
@@ -404,6 +506,11 @@ def embedded_navigation(browser, host, mobile):
     expect(send).to_be_disabled()
     field.fill('Preserve my exact answer.')
     expect(send).to_be_enabled()
+    expect(field).to_be_focused()
+    assert not key(page, 'ArrowLeft') and not events(page)
+    send.focus()
+    expect(send).to_be_focused()
+    assert not key(page, 'ArrowRight') and not events(page)
     field.press('Shift+Enter')
     expect(field).to_have_value('Preserve my exact answer.\n')
     if mobile:
@@ -430,8 +537,9 @@ def embedded_navigation(browser, host, mobile):
     page.go_forward()
     expect(title).to_have_text(next_question)
     assert len(events(page)) == 1
-    page.evaluate('document.activeElement.blur()')
+    target(board, 'left').focus()
     page.keyboard.press('ArrowDown')
+    target(board, 'right').focus()
     page.keyboard.press('ArrowRight')
     board.locator('[data-part=response-text]').fill('Save this with Finish.')
     finish.click()
@@ -588,8 +696,10 @@ if __name__ == '__main__':
     with serve_dist(args.dist) as host, sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ['ASK_TEST_CHROMIUM'])
         layouts(browser, host, args.demo, args.evidence)
-        interaction(browser, host, mobile=False)
-        interaction(browser, host, mobile=True)
+        interaction(browser, host, args.evidence, mobile=False)
+        interaction(browser, host, args.evidence, mobile=True)
+        keyboard_visibility(browser, host, args.evidence, mobile=False)
+        keyboard_visibility(browser, host, args.evidence, mobile=True)
         embedded_navigation(browser, host, mobile=False)
         embedded_navigation(browser, host, mobile=True)
         embedded_rejection_reasons(browser, host, mobile=False)
