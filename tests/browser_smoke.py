@@ -11,7 +11,7 @@ def main():
     errors = []
     base = os.getenv('TEST_BASE_URL','http://127.0.0.1:8000')
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(executable_path=os.getenv('ASK_TEST_CHROMIUM'))
         page = browser.new_page(base_url=base, viewport={'width':390,'height':844}, is_mobile=True, has_touch=True, device_scale_factor=1)
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.goto(base)
@@ -25,11 +25,14 @@ def main():
         sid = page.url.split('#')[1]
         def snapshot():
             return page.request.get('/api/sessions/' + sid).json()
+        def refresh():
+            with page.expect_response(lambda response: response.url == base + '/api/sessions/' + sid):
+                page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         def spatial_check():
             center = page.locator('#swipe-zone').bounding_box()
             cx,cy = center['x']+center['width']/2,center['y']+center['height']/2
             for direction in ['left','right','up','down']:
-                loc = page.locator(f'.option[data-direction="{direction}"]')
+                loc = page.locator(f'#question-host [data-direction="{direction}"]')
                 if not loc.count():
                     continue
                 b = loc.bounding_box(); x,y=b['x']+b['width']/2,b['y']+b['height']/2
@@ -46,7 +49,7 @@ def main():
         page.screenshot(path=str(output / 'question-desktop.png'),full_page=True)
         # Three substantive directions; down opens rejection without committing.
         for direction in ['left','right','up']:
-            option = page.locator(f'.option[data-direction="{direction}"]').get_attribute('data-option')
+            option = page.locator(f'#question-host [data-direction="{direction}"]').get_attribute('data-option')
             page.locator('#swipe-zone').focus()
             page.keyboard.press('Arrow' + direction.title())
             expect(page.locator('#question-title')).not_to_have_text(opening)
@@ -120,7 +123,7 @@ def main():
         for _ in range(4):
             spatial_check()
             old=page.locator('#question-title').text_content()
-            page.locator('.option[data-direction="left"]').click()
+            page.locator('#question-host [data-direction="left"]').click()
             page.wait_for_function('(old) => document.querySelector("#question-title")?.textContent !== old', arg=old)
         assert snapshot()['counts']['answered']==5
         page.reload()
@@ -152,14 +155,14 @@ def main():
             route.fulfill(json=data)
         usage_url = base + '/api/sessions/' + sid
         page.route(usage_url, mock_usage)
-        page.evaluate('refresh()')
+        refresh()
         expect(page.locator('#usage-totals [data-token="input_tokens"]')).to_have_text('≥ 3,400')
         expect(page.locator('#usage-totals [data-token="cached_input_tokens"]')).to_have_text('≥ 1,300')
         expect(page.locator('#usage-totals [data-token="output_tokens"]')).to_have_text('≥ 350')
         expect(page.locator('[data-cycle="old"] [data-token="cached_input_tokens"]')).to_have_text('—')
         page.click('details[data-job="repair"] summary')
         expect(page.locator('details[data-job="repair"]')).to_contain_text('Request 2 · repair · timeout')
-        page.evaluate('refresh()')
+        refresh()
         assert page.locator('details[data-job="repair"]').get_attribute('open') is not None
         page.screenshot(path=str(output / 'usage-mobile.png'), full_page=True)
         for width in [320, 1280]:
@@ -167,7 +170,7 @@ def main():
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         page.screenshot(path=str(output / 'usage-desktop.png'), full_page=True)
         page.unroute(usage_url, mock_usage)
-        page.evaluate('refresh()')
+        refresh()
         page.set_viewport_size({'width':390,'height':844})
         page.click('[data-tab="activity"]')
         expect(page.locator('#activity-list li').first).to_be_visible()
@@ -193,7 +196,7 @@ def main():
         expect(page.locator('#artifact-list .document').first).to_be_visible()
         expect(page.locator('input[name="resolves"]').first).to_be_visible()
         page.locator('input[name="resolves"]').first.check()
-        page.evaluate('refresh()')
+        refresh()
         expect(page.locator('input[name="resolves"]').first).to_be_checked()
         with page.expect_download() as download:
             page.click('#export-artifacts')

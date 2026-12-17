@@ -1,14 +1,12 @@
-'use strict';
+import {mountPracticeBoard} from './practice-board.mjs';
 const $ = id => document.getElementById(id);
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
 const requestId = () => typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,'0')).join('');
-const directions = ['left', 'right', 'up', 'down'];
-const arrows = ['←', '→', '↑', '↓'];
 const operatorMode = new URLSearchParams(location.search).has('setup');
 document.body.classList.toggle('operator-mode', operatorMode);
 let state = null, config = null, source = null, activity = [], tab = 'questions';
 let rejection = null;
-let saving = false, dragging = null, cardStarted = 0, shownCard = '', fetchSequence = 0;
+let saving = false, board = null, boardProps = null, cardStarted = 0, shownCard = '', fetchSequence = 0;
 let refreshTimer = null, toastTimer = null, openedReview = null, connected = true, serverStopped = false;
 
 async function api(path, body) {
@@ -51,6 +49,7 @@ async function loadSession(id) {
   source?.close(); source = null; fetchSequence++;
   serverStopped = false;
   state = await api('/sessions/' + id);
+  disposeBoard();
   try { rejection = JSON.parse(sessionStorage.getItem('rejection:' + id)); } catch { rejection = null; }
   location.hash = id;
   $('home').hidden = true; $('workspace').hidden = false; $('new-button').hidden = false;
@@ -74,6 +73,7 @@ async function loadSession(id) {
   source.onerror = () => { connected = false; renderStatus(); };
 }
 async function home() {
+  disposeBoard(); shownCard = '';
   source?.close(); source = null; rejection = null; state = null; fetchSequence++; location.hash = '';
   $('review-dialog').close(); $('source-dialog').close();
   $('home').hidden = false; $('workspace').hidden = true; $('new-button').hidden = true;
@@ -128,14 +128,21 @@ function renderStatus() {
   $('status-indicator').classList.toggle('busy', !serverStopped && (!!jobs.length || saving));
   $('queue-note').textContent = `${state.counts.answered} choices recorded · ${state.counts.ready} questions ready` + (operatorMode ? ` · ${state.counts.conditional} conditional · ${state.counts.pending} awaiting synthesis` : '');
 }
+function disposeBoard() {
+  board?.destroy(); board = null; boardProps = null;
+}
+function questionKey(question) {
+  return JSON.stringify([state.id, question.id, question.version, rejection?.stage]);
+}
 function renderQuestion() {
-  if (dragging) return;
+  if (board?.dragging) return;
   const q = state.question;
   if (q && rejection && (rejection.question !== q.id || rejection.version !== q.version)) setRejection(null);
-  const key = q ? q.id + ':' + q.version + ':' + (rejection?.stage || '') : `${state.phase}:${state.round_number}:${state.paused}:${state.review_requested}:${state.review?.id}:${state.bootstrapped}:${state.ready_for_review}:${state.jobs.length}:${state.error}`;
+  const key = q ? questionKey(q) : `${state.phase}:${state.round_number}:${state.paused}:${state.review_requested}:${state.review?.id}:${state.bootstrapped}:${state.ready_for_review}:${state.jobs.length}:${state.error}`;
   if (shownCard === key) return;
   shownCard = key; cardStarted = performance.now();
   const host = $('question-host');
+  disposeBoard();
   if (!q) {
     const copy = {
       preparing:['Preparing your next round', 'You can leave this page. We’ll prepare the important questions before you start.'],
@@ -154,21 +161,13 @@ function renderQuestion() {
     return;
   }
   const choices = cardChoices();
-  host.innerHTML = `<article class="question-card" aria-labelledby="question-title">
+  host.innerHTML = `<div class="ask-practice-shell"><article class="ask-practice-board" aria-labelledby="question-title">
     <div class="card-top"><span class="topic-pill">${escapeHTML(q.topic)}</span><button class="quiet" id="context-button">Why this question?</button></div>
     ${q.change_reason && !rejection ? `<p class="change-context">What changed: ${escapeHTML(q.change_reason)}</p>` : ''}
     ${rejection ? `<p class="rejection-context">${escapeHTML(q.text)}</p>` : ''}
-    <h2 id="question-title">${rejection ? (rejection.stage === 'text' ? 'Tell us what would fit' : 'What doesn’t fit?') : escapeHTML(q.text)}</h2>
-    ${rejection?.stage === 'text' ? `<form id="response-form"><label for="response-reason">What best describes your response?</label><select id="response-reason"><option value="other">Something else</option><option value="missing_option">An option is missing</option><option value="wrong_framing">The question is framed wrong</option><option value="not_applicable">This doesn’t apply to me</option><option value="not_sure">I’m not sure</option><option value="dont_care">I don’t care</option></select><label for="response-text">Your response</label><textarea id="response-text" rows="4" maxlength="2000" placeholder="What are we missing?">${escapeHTML(rejection.text || '')}</textarea><p class="field-hint">Up to 2,000 characters. Optional when you select a reason.</p><button class="primary" type="submit">Save response</button></form>` : `
-    <div class="options decision-board" aria-label="Answers arranged by direction">
-      ${[2,0,1,3].filter(i => choices[i]).map(i => { const o = choices[i]; return `<button class="option" data-option="${escapeHTML(o.id)}" data-direction="${directions[i]}" aria-label="${directions[i]}: ${escapeHTML(o.label)}"><span class="direction" aria-hidden="true">${arrows[i]}</span><span>${escapeHTML(o.label)}</span></button>`; }).join('')}
-      <div class="swipe-zone" id="swipe-zone" tabindex="0" role="group" aria-label="Drag from here toward an answer, or press its arrow key."><span class="drag-handle" aria-hidden="true">✥</span><span class="drag-caption">Drag here</span></div>
-    </div>
-    <div class="swipe-label" id="swipe-label" aria-live="polite">Tap an answer, use arrow keys, or drag toward it</div>
-    `}
+    ${rejection?.stage === 'text' ? `<h2 class="ask-practice-board__title" id="question-title">Tell us what would fit</h2><form id="response-form"><label for="response-reason">What best describes your response?</label><select id="response-reason"><option value="other">Something else</option><option value="missing_option">An option is missing</option><option value="wrong_framing">The question is framed wrong</option><option value="not_applicable">This doesn’t apply to me</option><option value="not_sure">I’m not sure</option><option value="dont_care">I don’t care</option></select><label for="response-text">Your response</label><textarea id="response-text" rows="4" maxlength="2000" placeholder="What are we missing?">${escapeHTML(rejection.text || '')}</textarea><p class="field-hint">Up to 2,000 characters. Optional when you select a reason.</p><button class="primary" type="submit">Save response</button></form>` : '<div id="practice-board-mount"></div>'}
     ${rejection ? '<button class="quiet" id="rejection-back">Back to choices</button>' : ''}
-  </article>`;
-  host.querySelectorAll('[data-option]').forEach(b => b.onclick = () => submit(b.dataset.option, 'tap'));
+  </article></div>`;
   $('context-button').onclick = showContext;
   if (rejection) $('rejection-back').onclick = () => { setRejection(null); shownCard = ''; render(); $('swipe-zone')?.focus({preventScroll:true}); };
   if (rejection?.stage === 'text') {
@@ -181,7 +180,30 @@ function renderQuestion() {
       if (reason === 'other' && !text) { toast('Type a response or choose a reason.'); $('response-text').focus(); return; }
       saveAnswer('none_fit', 'tap', {rejection_reason:reason, response_text:text});
     };
-  } else bindSwipe(q, choices);
+  } else {
+    const mount = $('practice-board-mount');
+    const isCurrent = () => state?.question && key === questionKey(state.question);
+    board = mountPracticeBoard(mount, {
+      localArrows: false,
+      onGestureEnd(direction) {
+        if (!isCurrent()) {
+          toast('That question changed while you were choosing. Please use the updated card.');
+          shownCard = ''; renderQuestion(); return false;
+        }
+        if (!direction) renderQuestion();
+      },
+    });
+    boardProps = {
+      questionId: q.id, presentationKey: key,
+      prompt: rejection ? 'What doesn’t fit?' : q.text,
+      choices: choices.slice(0, 3), selectedOptionId: null, disabled: saving,
+      onSelect: ({optionId, method}) => { if (isCurrent()) submit(optionId, method); },
+      lowerAction: {...choices[3], onActivate: ({actionId, method}) => { if (isCurrent()) submit(actionId, method); }},
+    };
+    board.update(boardProps);
+    board.handle.id = 'swipe-zone';
+    mount.querySelector('h2').id = 'question-title';
+  }
 }
 function setRejection(value) {
   rejection = value;
@@ -219,6 +241,7 @@ async function saveAnswer(option, method, details = {}) {
   const body = {question_id:q.id, question_version:q.version, option_id:option,
     ...details, request_id:requestId(), method, elapsed_ms:Math.min(86400000, Math.floor(performance.now()-cardStarted))};
   saving = true; renderStatus();
+  if (board) board.update({...boardProps, disabled: true});
   $('question-host').querySelectorAll('button').forEach(b => b.disabled = true);
   try {
     const next = await api(sessionPath('/answers'), body);
@@ -229,44 +252,6 @@ async function saveAnswer(option, method, details = {}) {
   } finally {
     saving = false; shownCard = ''; render(); $('swipe-zone')?.focus({preventScroll:true});
   }
-}
-function bindSwipe(q, choices) {
-  const zone = $('swipe-zone');
-  zone.onpointerdown = event => {
-    if (saving || !event.isPrimary || (event.pointerType === 'mouse' && event.button !== 0)) return;
-    dragging = {x:event.clientX, y:event.clientY, id:event.pointerId, question:q.id, version:q.version, direction:null};
-    zone.setPointerCapture(event.pointerId);
-    zone.classList.add('dragging');
-  };
-  zone.onpointermove = event => {
-    if (!dragging || event.pointerId !== dragging.id) return;
-    const dx = event.clientX - dragging.x, dy = event.clientY - dragging.y;
-    const ax = Math.abs(dx), ay = Math.abs(dy);
-    let direction = null;
-    if (Math.max(ax,ay) >= 55 && Math.min(ax,ay) < Math.max(ax,ay) * .55) direction = ax > ay ? (dx < 0 ? 'left':'right') : (dy < 0 ? 'up':'down');
-    const index = directions.indexOf(direction);
-    if (!choices[index]) direction = null;
-    dragging.direction = direction;
-    zone.classList.toggle('ready', !!direction);
-    zone.style.transform = `translate(${dx * .08}px, ${dy * .08}px)`;
-    $('swipe-label').textContent = direction ? 'Release: ' + choices[index].label : 'Keep dragging toward one answer';
-    document.querySelectorAll('.option').forEach(b => b.classList.toggle('highlight', b.dataset.direction === direction));
-  };
-  function finish(event, cancelled=false) {
-    if (!dragging || event.pointerId !== dragging.id) return;
-    const gesture = dragging; dragging = null;
-    zone.style.transform = ''; zone.classList.remove('dragging','ready');
-    document.querySelectorAll('.option').forEach(b => b.classList.remove('highlight'));
-    if ($('swipe-label')) $('swipe-label').textContent = 'Tap an answer, use arrow keys, or drag toward it';
-    if (gesture.question !== state.question?.id || gesture.version !== state.question?.version) {
-      toast('That question changed while you were choosing. Please use the updated card.'); shownCard=''; renderQuestion(); return;
-    }
-    if (!cancelled && gesture.direction) submit(choices[directions.indexOf(gesture.direction)].id, 'swipe');
-    else renderQuestion();
-  }
-  zone.onpointerup = event => finish(event);
-  zone.onpointercancel = event => finish(event, true);
-  zone.onlostpointercapture = event => finish(event, true);
 }
 function showContext() {
   const q = state.question;
@@ -441,11 +426,9 @@ $('accept-form').onsubmit = async event => {
 };
 document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => setTab(b.dataset.tab));
 document.addEventListener('keydown', event => {
-  if (!state?.question || tab !== 'questions' || saving || event.repeat || document.querySelector('dialog[open]') || /INPUT|TEXTAREA|SELECT/.test(event.target.tagName) || (event.target.tagName === 'BUTTON' && !event.target.closest('.option'))) return;
-  if (rejection?.stage === 'text') return;
-  const choices = cardChoices();
-  const index = ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].indexOf(event.key);
-  if (index >= 0 && choices[index]) { event.preventDefault(); submit(choices[index].id, 'keyboard'); }
+  if (!state?.question || tab !== 'questions' || saving || document.querySelector('dialog[open]') || /INPUT|TEXTAREA|SELECT/.test(event.target.tagName) || (event.target.tagName === 'BUTTON' && !event.target.closest('#practice-board-mount'))) return;
+  if (rejection?.stage === 'text' || boardProps?.presentationKey !== questionKey(state.question)) return;
+  board?.handleArrow(event);
 });
 setInterval(renderStatus, 1000);
 document.addEventListener('visibilitychange', () => { if(!document.hidden && state) refresh(); });

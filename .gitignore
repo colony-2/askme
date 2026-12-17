@@ -9,3 +9,6 @@ test-results/
 node_modules/
 /packages/interview-card/dist/
 /packages/interview-card/*.tgz
+/packages/practice-board/dist/
+/packages/practice-board/*.tgz
+/tests/integration/practice-board-host/dist/

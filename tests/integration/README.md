@@ -2,9 +2,20 @@
 
 ## C2 pre-merge verify hook
 
-C2 discovers `.c2/recipes/hooks/build/verify.yaml` in the candidate. The hook checks that the worker checkout matches the supplied candidate SHA, then runs the checks from a scratch copy of that commit. It returns `passed` or `failed` plus `verify.log` to the merge gate. It does not publish or modify the checkout.
+C2 discovers `.c2/recipes/hooks/build/verify.yaml` in the candidate. The hook checks that the worker checkout matches the supplied candidate SHA, then runs the checks from a scratch copy of that commit. It returns `passed` or `failed` plus `verify.log` and, when checks run, `board-evidence.tar.gz` to the merge gate. It does not publish or modify the checkout.
 
 The hook runs the packet unit tests and the three HTTPS c2j cases below before installing the freshly packed card in the clean React/React DOM 18.3.1 host. It checks stored-document and secret references for private staging and reported usage on ordinary provider failure. It then checks the exported navigation helpers and walks the actual audited and budget-shortened packets in Chromium.
+
+The practice-board check builds and packs the export, locks the tarball as a relative `file:` dependency, compares its integrity and verifies there is no unrelated lockfile drift. A separate host install uses only that tarball and the fixture files with `npm ci --ignore-scripts`, then typechecks strictly and builds with Vite. Chromium exercises the built static host and the real standalone demo. Board evidence includes paired desktop and phone screenshots, geometry, and a candidate tarball SHA-256 (not a release receipt). The evidence bundle does not contain the tarball.
+
+To run the board checks alone from the checkout, put the hook's Chromium on `PATH` and use its pinned font and Python dependencies:
+
+```sh
+export ASK_VERIFY_FONT_PACKAGE='github:NixOS/nixpkgs/2ad48bb4ab952d317de4a966aa0af5822c5d3d34#dejavu_fonts'
+uv run --no-project --with-requirements requirements.txt --with playwright==1.61.0 \
+  --with PyYAML==6.0.3 --with pytest==9.0.3 \
+  python tests/integration/verify_candidate.py "$(mktemp -d)" --board-only
+```
 
 The hook declares `ubuntu-26.04-arm64`, pinned Nix Chromium and fonts, and a Python environment. It needs the worker's `c2j`, OpenSSL and Node/npm, loopback access for the stub and browser host, and access to prepare the declared packages and install the npm lockfiles. All c2j fixture jobs and the synthetic key live in the embedded test runtime, so the hook needs no production tenant grant or advertised candidate ref. A hook run tests the candidate on the allocated worker but does not check an external consumer's Git selector, deployed tenant grants, or metric replay.
 

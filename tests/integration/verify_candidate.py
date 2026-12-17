@@ -1,23 +1,28 @@
 """Run the Ask candidate checks inside the pre-merge hook's scratch checkout."""
 
 import argparse
-import functools
+import base64
+import hashlib
 import json
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
+import tarfile
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
 from xml.sax.saxutils import escape
 
 import yaml
 
 from stub import Handler
-
 
 def run(*argv, **kwargs):
     print("+", *argv, flush=True)
@@ -86,7 +91,7 @@ def check_reports(cases, public):
     print("Stored-document staging and report privacy passed.", flush=True)
 
 
-def run_card(scratch, cases):
+def browser_env(scratch):
     chromium = shutil.which("chromium")
     if not chromium:
         raise RuntimeError("The verify hook needs its declared Chromium package")
@@ -94,12 +99,21 @@ def run_card(scratch, cases):
                                     text=True).strip()
     font_config = scratch / "fonts.conf"
     font_config.write_text(f'<fontconfig><dir>{escape(fonts)}/share/fonts</dir>'
+                           '<alias><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>'
                            f'<cachedir>{escape(str(scratch / "font-cache"))}</cachedir></fontconfig>')
+    run(chromium, '--version')
+    return {**os.environ, 'FONTCONFIG_FILE': str(font_config), 'ASK_TEST_CHROMIUM': chromium}
+
+
+def npm(*args, **kwargs):
+    run('npm', *args, env={**os.environ, 'npm_config_registry': 'https://registry.npmjs.org'}, **kwargs)
+
+
+def run_card(scratch, cases, env):
     package = Path("packages/interview-card")
     host = scratch / "host"
     shutil.copytree("tests/integration/react-host", host)
     check_reports(cases, host / "public")
-    npm = functools.partial(run, "npm", env={**os.environ, "npm_config_registry": "https://registry.npmjs.org"})
     npm("ci", "--ignore-scripts", "--no-audit", cwd=package)
     npm("run", "build", cwd=package)
     npm("pack", "--ignore-scripts", "--pack-destination", scratch, cwd=package)
@@ -112,13 +126,127 @@ def run_card(scratch, cases):
             raise ValueError(f"Expected {runtime} 18.3.1, got {version}")
     npm("run", "build", cwd=host)
     run("node", "--test", "navigation.test.mjs", cwd=host)
-    run(sys.executable, "tests/integration/browser_card.py", host / "public", "--chromium", chromium,
-        env={**os.environ, "FONTCONFIG_FILE": str(font_config)})
+    run(sys.executable, "tests/integration/browser_card.py", host / "public", "--chromium", env['ASK_TEST_CHROMIUM'], env=env)
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2) + '\n')
+
+
+def pack_board(scratch, evidence):
+    package = Path('packages/practice-board')
+    fixture = Path('tests/integration/practice-board-host')
+    version = read_json(package / 'package.json')['version']
+    name = '@askme/practice-board'
+    run('node', '--version')
+    npm('--version')
+    npm('ci', '--ignore-scripts', '--no-audit', cwd=package)
+    npm('run', 'build', cwd=package)
+    npm('pack', '--ignore-scripts', '--pack-destination', scratch, cwd=package)
+    tarball = scratch / f'askme-practice-board-{version}.tgz'
+    with tarfile.open(tarball) as packed:
+        contents = sorted(packed.getnames())
+        assert contents == sorted(f'package/{path}' for path in (
+            'README.md', 'package.json', 'dist/index.js', 'dist/index.d.ts',
+            'dist/practice-board.mjs', 'dist/style.css', 'dist/style.d.css.ts',
+        )), contents
+        for packed_path, source_path in [('practice-board.mjs', 'practice-board.mjs'), ('style.css', 'practice-board.css')]:
+            assert packed.extractfile(f'package/dist/{packed_path}').read() == (Path('app/static') / source_path).read_bytes()
+
+    def stage(host):
+        host.mkdir()
+        for path in ['package.json', 'package-lock.json', 'app.tsx', 'index.html', 'tsconfig.json']:
+            shutil.copy2(fixture / path, host / path)
+        shutil.copy2(tarball, host)
+
+    lock_host, clean_host = scratch / 'lock-board', scratch / 'clean-board'
+    stage(lock_host)
+    manifest = read_json(lock_host / 'package.json')
+    relative_spec = f'file:{tarball.name}'
+    manifest['dependencies'][name] = relative_spec
+    write_json(lock_host / 'package.json', manifest)
+    npm('install', '--package-lock-only', '--ignore-scripts', '--no-audit', cwd=lock_host)
+    lock = read_json(lock_host / 'package-lock.json')
+    entry = lock['packages'][f'node_modules/{name}']
+    integrity = 'sha512-' + base64.b64encode(hashlib.sha512(tarball.read_bytes()).digest()).decode('ascii')
+    assert (entry['version'], entry['resolved'], entry['integrity']) == (version, relative_spec, integrity), entry
+    lock['packages'].pop(f'node_modules/{name}')
+    assert lock['packages']['']['dependencies'].pop(name) == relative_spec
+    assert lock == read_json(fixture / 'package-lock.json'), 'Packing changed unrelated locked dependencies'
+
+    stage(clean_host)
+    for path in ['package.json', 'package-lock.json']:
+        shutil.copy2(lock_host / path, clean_host / path)
+    npm('ci', '--ignore-scripts', '--no-audit', cwd=clean_host)
+    npm('run', 'build', cwd=clean_host)
+    modules = clean_host / 'node_modules'
+    installed = modules / name
+    assert installed.is_dir() and not installed.is_symlink() and not (installed / 'node_modules').exists()
+    installed_manifest = read_json(installed / 'package.json')
+    assert installed_manifest['version'] == version and 'dependencies' not in installed_manifest
+    assert {key: value for key, value in installed_manifest.get('scripts', {}).items() if key != 'build'} == {}
+    versions = {tool: read_json(modules / tool / 'package.json')['version']
+                for tool in ['react', 'react-dom', 'typescript', 'vite']}
+    assert versions == {'react': '18.3.1', 'react-dom': '18.3.1', 'typescript': '5.8.3', 'vite': '5.4.21'}
+    [css] = (clean_host / 'dist/assets').glob('*.css')
+    assert '.ask-practice-board__grid' in css.read_text()
+    receipt = dict(package=name, version=version, sha256=hashlib.sha256(tarball.read_bytes()).hexdigest(),
+                   relative_spec=relative_spec, lock_entry=entry, files=contents, host_versions=versions)
+    write_json(evidence / 'board-pack-check.json', receipt)
+    print('Packed board:', json.dumps(receipt), flush=True)
+    return clean_host / 'dist'
+
+
+@contextmanager
+def serve_demo(scratch, env):
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    base = f'http://127.0.0.1:{port}'
+    with subprocess.Popen([sys.executable, '-m', 'app', '--port', str(port), '--log-level', 'warning'],
+                          env={**env, 'DATABASE_PATH': str(scratch / 'demo.sqlite3'), 'DEMO_DELAY': '.05',
+                               'LLM_API_KEY': '', 'LLM_MODEL': ''}) as server:
+        try:
+            until = time.monotonic() + 15
+            while time.monotonic() < until and server.poll() is None:
+                try:
+                    with urlopen(base + '/api/config', timeout=1):
+                        break
+                except URLError:
+                    time.sleep(.1)
+            else:
+                raise RuntimeError('The standalone practice server did not start')
+            yield base
+        finally:
+            server.terminate()
+            try:
+                server.wait(10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+
+
+def run_board(scratch, evidence, env):
+    run('node', '--test', 'tests/integration/swipe.test.mjs')
+    host = pack_board(scratch, evidence)
+    with serve_demo(scratch, env) as base:
+        run(sys.executable, 'tests/integration/browser_practice_board.py', host, base, evidence, env=env)
+        run(sys.executable, 'tests/browser_smoke.py', env={**env, 'TEST_BASE_URL': base})
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scratch", type=Path)
-    scratch = parser.parse_args().scratch.resolve()
-    run(sys.executable, "-m", "pytest", "-q", "tests/test_interview_packet.py")
-    run_card(scratch, run_c2j(scratch))
+    parser.add_argument('--board-only', action='store_true')
+    args = parser.parse_args()
+    scratch = args.scratch.resolve()
+    evidence = scratch / 'review'
+    evidence.mkdir(exist_ok=True)
+    env = browser_env(scratch)
+    if not args.board_only:
+        run(sys.executable, "-m", "pytest", "-q", "tests/test_interview_packet.py")
+        run_card(scratch, run_c2j(scratch), env)
+    run_board(scratch, evidence, env)

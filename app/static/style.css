@@ -440,13 +440,6 @@ label {
   font-size:12px;
   color:var(--accent);
 }
-.question-card {
-  background:white;
-  border:1px solid #e0e6ed;
-  border-radius:var(--radius);
-  padding:28px;
-  box-shadow:0 12px 35px #213e5810;
-}
 .card-top {
   display:flex;
   justify-content:space-between;
@@ -467,87 +460,6 @@ label {
   font-size:13px;
   min-height:32px;
   padding:4px 8px;
-}
-.question-card h2 {
-  font-size:clamp(23px,3vw,29px);
-  line-height:1.3;
-  letter-spacing:-.035em;
-  margin:0;
-  min-height:74px;
-}
-.swipe-zone {
-  margin:18px 0 20px;
-  min-height:86px;
-  border-radius:14px;
-  background:#f7f9fc;
-  display:flex;
-  flex-direction:column;
-  align-items:center;
-  justify-content:center;
-  gap:6px;
-  touch-action:none;
-  user-select:none;
-  border:1px solid #edf0f5;
-  cursor:grab;
-  transition:background .15s,transform .12s;
-}
-.swipe-zone.dragging {
-  cursor:grabbing;
-  transition:background .1s;
-}
-.swipe-zone.ready {
-  background:#e8efff;
-  border-color:#9cb1f3;
-}
-.compass {
-  font-size:25px;
-  color:#8496ad;
-  letter-spacing:12px;
-  padding-left:12px;
-}
-.swipe-label {
-  font-size:13px;
-  color:var(--muted);
-  text-align:center;
-  padding:0 10px;
-}
-.ready .swipe-label {
-  font-weight:650;
-  color:#2f55b8;
-}
-.options {
-  display:grid;
-  grid-template-columns:1fr 1fr;
-  gap:10px;
-}
-.option {
-  background:white;
-  border:1px solid #d7e0ea;
-  border-radius:12px;
-  min-height:73px;
-  padding:13px 12px;
-  display:flex;
-  align-items:center;
-  gap:12px;
-  text-align:left;
-  line-height:1.35;
-  font-size:15px;
-}
-.option:hover,.option.highlight {
-  background:var(--accent-soft);
-  border-color:#9cb1f3;
-}
-.direction {
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  border-radius:7px;
-  width:27px;
-  height:27px;
-  flex-shrink:0;
-  background:#eff3f8;
-  font-size:18px;
-  color:#667b94;
 }
 .special-options {
   display:flex;
@@ -890,25 +802,8 @@ dialog::backdrop {
     margin-bottom:18px;
     gap:26px;
   }
-  .question-card {
-    padding:22px;
-  }
-  .question-card h2 {
-    font-size:25px;
-    min-height:64px;
-  }
   .card-top {
     margin-bottom:17px;
-  }
-  .swipe-zone {
-    margin:15px 0;
-    min-height:78px;
-  }
-  .option {
-    font-size:14px;
-    min-height:68px;
-    padding:11px;
-    gap:9px;
   }
   .flow-footer {
     margin-top:8px;
@@ -942,20 +837,6 @@ dialog::backdrop {
   .workspace {
     padding-left:12px;
     padding-right:12px;
-  }
-  .question-card {
-    padding:18px;
-  }
-  .question-card h2 {
-    font-size:23px;
-  }
-  .option {
-    font-size:13px;
-    gap:6px;
-  }
-  .direction {
-    width:23px;
-    height:23px;
   }
   .special-options {
     gap:4px;
@@ -994,88 +875,6 @@ body.operator-mode .participant-only {
   font-weight: 650;
   color: #3152a3;
 }
-/* Physical answer positions match their gesture and keyboard directions. */
-.options.decision-board {
-  grid-template-columns: minmax(0, 1fr) 92px minmax(0, 1fr);
-  grid-template-rows: auto minmax(96px, auto) auto;
-  gap: 12px;
-  align-items: stretch;
-  margin: 22px 0 14px;
-}
-.decision-board .option {
-  justify-content: center;
-  text-align: center;
-  min-height: 78px;
-  flex-direction: column;
-  gap: 8px;
-}
-.decision-board [data-direction=left] {
-  grid-column: 1;
-  grid-row: 2;
-}
-.decision-board [data-direction=right] {
-  grid-column: 3;
-  grid-row: 2;
-}
-.decision-board [data-direction=up],
-.decision-board [data-direction=down] {
-  grid-column: 1 / -1;
-  justify-self: center;
-  width: 66%;
-  max-width: 280px;
-}
-.decision-board [data-direction=up] {
-  grid-row: 1;
-}
-.decision-board [data-direction=down] {
-  grid-row: 3;
-  flex-direction: column-reverse;
-}
-.decision-board .swipe-zone {
-  grid-column: 2;
-  grid-row: 2;
-  min-height: 96px;
-  margin: 0;
-  align-self: center;
-  border-radius: 50%;
-}
-.drag-handle {
-  font-size: 32px;
-  line-height: 1;
-  color: #607cab;
-}
-.drag-caption {
-  font-size: 12px;
-  color: var(--muted);
-}
-#swipe-label {
-  min-height: 38px;
-  font-size: 13px;
-}
-@media (max-width: 800px) {
-  .options.decision-board {
-    grid-template-columns: minmax(0, 1fr) 64px minmax(0, 1fr);
-    gap: 9px;
-    margin: 15px 0 10px;
-  }
-  .decision-board .option {
-    min-height: 70px;
-    padding: 10px 7px;
-    font-size: 14px;
-  }
-  .decision-board .swipe-zone {
-    min-height: 78px;
-  }
-  .decision-board [data-direction=up],
-  .decision-board [data-direction=down] {
-    width: 72%;
-  }
-  .drag-caption {
-    font-size: 11px;
-  }
-}
-
-/* Keep the participant's stop control reachable on a phone. */
 @media (max-width: 800px) {
   #questions-view { padding-bottom: 76px; }
   .flow-footer {
