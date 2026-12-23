@@ -23,6 +23,7 @@ from xml.sax.saxutils import escape
 import yaml
 
 from stub import Handler
+from verify_board_git import BOARD, BOARD_DIST_FILES, snapshot_source, verify_git_board
 
 def run(*argv, **kwargs):
     print("+", *argv, flush=True)
@@ -109,6 +110,16 @@ def npm(*args, **kwargs):
     run('npm', *args, env={**os.environ, 'npm_config_registry': 'https://registry.npmjs.org'}, **kwargs)
 
 
+def build_board_npm(package):
+    source_lock = (package / 'package-lock.json').read_bytes()
+    run('node', '--version')
+    npm('--version')
+    npm('ci', '--ignore-scripts', '--no-audit', cwd=package)
+    npm('run', 'build', cwd=package)
+    assert (package / 'package-lock.json').read_bytes() == source_lock
+    return (package / 'dist').resolve()
+
+
 def run_card(scratch, cases, env):
     package = Path("packages/interview-card")
     host = scratch / "host"
@@ -142,17 +153,13 @@ def pack_board(scratch, evidence):
     fixture = Path('tests/integration/practice-board-host')
     version = read_json(package / 'package.json')['version']
     name = '@askme/practice-board'
-    run('node', '--version')
-    npm('--version')
-    npm('ci', '--ignore-scripts', '--no-audit', cwd=package)
-    npm('run', 'build', cwd=package)
+    build_board_npm(package)
     npm('pack', '--ignore-scripts', '--pack-destination', scratch, cwd=package)
     tarball = scratch / f'askme-practice-board-{version}.tgz'
     with tarfile.open(tarball) as packed:
         contents = sorted(packed.getnames())
         assert contents == sorted(f'package/{path}' for path in (
-            'README.md', 'package.json', 'dist/index.js', 'dist/index.d.ts',
-            'dist/practice-board.mjs', 'dist/style.css', 'dist/style.d.css.ts',
+            'README.md', 'package.json', *(f'dist/{name}' for name in BOARD_DIST_FILES),
         )), contents
         for packed_path, source_path in [('practice-board.mjs', 'practice-board.mjs'), ('style.css', 'practice-board.css')]:
             assert packed.extractfile(f'package/dist/{packed_path}').read() == (Path('app/static') / source_path).read_bytes()
@@ -188,7 +195,7 @@ def pack_board(scratch, evidence):
     assert installed.is_dir() and not installed.is_symlink() and not (installed / 'node_modules').exists()
     installed_manifest = read_json(installed / 'package.json')
     assert installed_manifest['version'] == version and 'dependencies' not in installed_manifest
-    assert {key: value for key, value in installed_manifest.get('scripts', {}).items() if key != 'build'} == {}
+    assert installed_manifest['scripts'] == {'build': 'tsc && node build-assets.mjs', 'prepack': 'pnpm run build'}
     versions = {tool: read_json(modules / tool / 'package.json')['version']
                 for tool in ['react', 'react-dom', 'typescript', 'vite']}
     assert versions == {'react': '18.3.1', 'react-dom': '18.3.1', 'typescript': '5.8.3', 'vite': '5.4.21'}
@@ -245,8 +252,14 @@ if __name__ == "__main__":
     scratch = args.scratch.resolve()
     evidence = scratch / 'review'
     evidence.mkdir(exist_ok=True)
+    snapshot = snapshot_source(Path.cwd(), scratch, os.environ.get('ASK_VERIFY_TREE'))
     env = browser_env(scratch)
     if not args.board_only:
         run(sys.executable, "-m", "pytest", "-q", "tests/test_interview_packet.py")
         run_card(scratch, run_c2j(scratch), env)
     run_board(scratch, evidence, env)
+    reference_revision = os.environ.get('ASK_VERIFY_NPM_BASELINE')
+    reference = (build_board_npm(scratch / 'npm-reference' / BOARD) if reference_revision else
+                 (BOARD / 'dist').resolve())
+    verify_git_board(snapshot, scratch, evidence, reference,
+                     reference_revision or os.environ.get('CANDIDATE'))

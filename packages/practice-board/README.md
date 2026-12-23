@@ -20,3 +20,7 @@ Desktop uses a center drag handle, directional buttons and arrow keys, a Back an
 In the embed, Tab to an answer button or the visible drag handle to use the arrow shortcuts. An unmodified arrow activates the available answer or lower action in that direction on the focused, enabled board only, and only then does the board prevent the key's default action. Modified arrows, arrows on the page body, in text fields, or on other controls (including Back, Forward, and Finish), and arrows for unavailable directions are left alone. Use Enter or Space to activate a focused answer button. These focus rules do not change the standalone interview's shortcuts.
 
 To build from the Ask source checkout, run `npm ci --ignore-scripts` and `npm run build` in this directory. The build packages the same renderer, gesture handling, and scoped stylesheet served by the standalone interview.
+
+For a pinned Git install, use pnpm `10.0.0` and pin the full Ask commit and `/packages/practice-board` subdirectory. Leave scripts enabled: pnpm installs the board's build dependencies from this directory's frozen pnpm lock and runs `prepack`. The root pnpm lock selects the package manager for Git preparation; it does not hold the board's build dependencies. No generated files are tracked. An install with scripts disabled may exit successfully without providing either export.
+
+For npm tarball testing, run the explicit npm build above before `npm pack --ignore-scripts`. Plain `npm pack` runs `prepack`, which requires pnpm.

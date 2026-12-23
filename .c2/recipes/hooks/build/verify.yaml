@@ -10,6 +10,7 @@ input_schema:
   settings: {type: artifact, required: false}
 inputs:
   candidate: '${{ inputs.candidate }}'
+  base: '${{ inputs.base }}'
 sequence:
   - id: verify_candidate
     op: command_execution
@@ -35,6 +36,7 @@ sequence:
         REPO: '${{ context.environment.op.worktree_path }}'
         OUTBOX: '${{ context.environment.op.outbox }}'
         CANDIDATE: '${{ inputs.candidate }}'
+        BASE: '${{ inputs.base }}'
         ASK_VERIFY_FONT_PACKAGE: 'github:NixOS/nixpkgs/2ad48bb4ab952d317de4a966aa0af5822c5d3d34#dejavu_fonts'
       run: |
         if bash -euo pipefail -c '
@@ -47,10 +49,16 @@ sequence:
           scratch=$(mktemp -d)
           trap "rm -rf -- \"$scratch\"" EXIT
           mkdir "$scratch/source" "$scratch/review"
+          export ASK_VERIFY_TREE=$(git -C "$REPO" rev-parse "$CANDIDATE^{tree}")
           git -C "$REPO" archive "$CANDIDATE" | tar -x -C "$scratch/source"
+          if [[ "$BASE" == 4c33130f7f2eefc5ffa2e31a1ebd05266eff085e ]]; then
+            export ASK_VERIFY_NPM_BASELINE="$BASE"
+            mkdir "$scratch/npm-reference"
+            git -C "$REPO" archive "$BASE" | tar -x -C "$scratch/npm-reference"
+          fi
           cd "$scratch/source"
           result=0
-          python3 tests/integration/verify_candidate.py "$scratch" || result=$?
+          python3 -B tests/integration/verify_candidate.py "$scratch" || result=$?
           tar -czf "$OUTBOX/board-evidence.tar.gz" -C "$scratch" review
           exit "$result"
         ' > "$OUTBOX/verify.log" 2>&1; then
@@ -61,7 +69,7 @@ sequence:
 outputs:
   api_version: c2.build-hook/v1
   status: '${{ sequence.verify_candidate.outputs.stdout }}'
-  summary: '${{ "Ask packet, packed card, practice board, and standalone checks " + sequence.verify_candidate.outputs.stdout + ". See verify.log." }}'
+  summary: '${{ "Ask packet, packed card, practice board, standalone, and cold Git install checks " + sequence.verify_candidate.outputs.stdout + ". See verify.log." }}'
   artifact_refs: >-
     ${{ "board-evidence.tar.gz" in sequence.verify_candidate.artifacts
       ? {"verify.log": sequence.verify_candidate.artifacts["verify.log"],

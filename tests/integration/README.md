@@ -8,13 +8,19 @@ The hook runs the packet unit tests and the three HTTPS c2j cases below before i
 
 The practice-board check builds and packs the export, locks the tarball as a relative `file:` dependency, compares its integrity and verifies there is no unrelated lockfile drift. A separate host install uses only that tarball and the fixture files with `npm ci --ignore-scripts`, then typechecks strictly and builds with Vite. Chromium exercises the built static host and the real standalone demo. Board evidence includes paired desktop and phone screenshots, geometry, and a candidate tarball SHA-256 (not a release receipt). The evidence bundle does not contain the tarball.
 
-To run the board checks alone from the checkout, put the hook's Chromium on `PATH` and use its pinned font and Python dependencies:
+The hook also tests a cold pnpm `10.0.0` Git-subdirectory install in a disposable Ask consumer. Neither the consumer nor Git preparation has npm on `PATH`. The test checks both exports and byte-compares all five generated files against an independent clean npm build, rejects stale and missing nested pnpm locks, and tests scripts disabled with the same consumer lock. For the source-only transition from `4c33130f`, the hook builds the reference from that separate base archive; for later bases it uses the candidate's clean npm lane so deliberate board changes can still be tested. The log and JSON receipt are in the evidence bundle. This is an Ask fixture, not a remote Git or Cortex integration check.
+
+To run the board checks alone on a clean commit, put the hook's Chromium on `PATH` and use its pinned font and Python dependencies:
 
 ```sh
 export ASK_VERIFY_FONT_PACKAGE='github:NixOS/nixpkgs/2ad48bb4ab952d317de4a966aa0af5822c5d3d34#dejavu_fonts'
+scratch=$(mktemp -d)
+mkdir "$scratch/source"
+git archive HEAD | tar -x -C "$scratch/source"
+cd "$scratch/source"
 uv run --no-project --with-requirements requirements.txt --with playwright==1.61.0 \
   --with PyYAML==6.0.3 --with pytest==9.0.3 \
-  python tests/integration/verify_candidate.py "$(mktemp -d)" --board-only
+  python -B tests/integration/verify_candidate.py "$scratch" --board-only
 ```
 
 The hook declares `ubuntu-26.04-arm64`, pinned Nix Chromium and fonts, and a Python environment. It needs the worker's `c2j`, OpenSSL and Node/npm, loopback access for the stub and browser host, and access to prepare the declared packages and install the npm lockfiles. All c2j fixture jobs and the synthetic key live in the embedded test runtime, so the hook needs no production tenant grant or advertised candidate ref. A hook run tests the candidate on the allocated worker but does not check an external consumer's Git selector, deployed tenant grants, or metric replay.
